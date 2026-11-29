@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | working
-#       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore
+#       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. done and escalate copy the lane's report file into a private
 # per-user directory under /tmp before setting any token, so the report outlives its pane and lane_report carries
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 command -v jq >/dev/null || die "jq is required"
@@ -175,6 +175,7 @@ case $cmd in
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
+  board) { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ -n "$2" ]; }; } || die "$usage" ;;
   *) die "$usage" ;;
 esac
 
@@ -256,6 +257,126 @@ if [ "$cmd" = restore ]; then
     restore_one "$record" "$agents"
   done
   [ "$touched" = 0 ] || start_watcher "$HERDR_PANE_ID"
+  exit 0
+fi
+
+if [ "$cmd" = board ]; then
+  # Resolve the coordinator: argument, else this session's own id.
+  if [ $# -ge 2 ]; then
+    coord_arg=$2
+  else
+    coord_arg=
+  fi
+  if [ -n "$coord_arg" ]; then
+    if [ "$app" = 1 ]; then
+      info=$(unset HC_TERMINAL_ID; hc get "$coord_arg" --json 2>/dev/null) || die "no terminal $coord_arg"
+      coordinator=$(jq -r '.address // empty' <<<"$info")
+      [ -n "$coordinator" ] || die "no terminal $coord_arg"
+    else
+      coordinator=$coord_arg
+    fi
+  else
+    if [ "$app" = 1 ]; then
+      [ -n "${HC_TERMINAL_ID:-}" ] || die "$usage"
+      coordinator=$HC_TERMINAL_ID
+    else
+      [ -n "${HERDR_PANE_ID:-}" ] || die "$usage"
+      coordinator=$HERDR_PANE_ID
+    fi
+  fi
+
+  lanes=()
+  if [ "$app" = 0 ]; then
+    raw=$(herdr agent list 2>/dev/null) || die "could not list agents"
+    while IFS= read -r line; do
+      [ -n "$line" ] && lanes+=("$line")
+    done < <(jq -c --arg c "$coordinator" '
+      .result.agents[]?
+      | select((.tokens.lane_of // null) == $c)
+      | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end),
+         at:.pane_id, lane_state:(.tokens.lane_state // null), lane_note:(.tokens.lane_note // null),
+         lane_report:(.tokens.lane_report // null), goal_startup:(.tokens.goal_startup // null),
+         agent_status:(.agent_status // "unknown")}' <<<"$raw")
+  else
+    ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
+    addresses=$(jq -r --arg c "$coordinator" '.terminals[]? | select(.parent == $c) | .address' <<<"$ls_json" 2>/dev/null)
+    for addr in $addresses; do
+      [ -n "$addr" ] || continue
+      info=$(unset HC_TERMINAL_ID; hc get "$addr" --json 2>/dev/null) || continue
+      lo=$(jq -r '.labels.lane_of // empty' <<<"$info")
+      [ "$lo" = "$coordinator" ] || continue
+      obj=$(jq -c --arg addr "$addr" '
+        {mode:"app", name:(if .name == null or .name == "" then $addr else .name end),
+         at:$addr, lane_state:(.labels.lane_state // null), lane_note:(.labels.lane_note // null),
+         lane_report:(.labels.lane_report // null), goal_startup:(.labels.goal_startup // null),
+         agent_status:(.status.state // null), agent_msg:(.status.msg // null),
+         term_state:(.state // null)}' <<<"$info")
+      lanes+=("$obj")
+    done
+  fi
+
+  if [ ${#lanes[@]} -eq 0 ]; then
+    echo "no lanes for $coordinator"
+    exit 0
+  fi
+
+  lanes_json=$(printf '%s\n' "${lanes[@]}" | jq -s '.')
+
+  rows_json=$(jq --argjson now "$(date +%s)" '
+    def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
+    def epoch_of($r):
+      if ($r | type) != "string" then null
+      elif ($r | startswith("start-")) then null
+      else
+        ($r | split("/") | last | rtrimstr(".md")) as $base
+        | ($base | split("-")[0]) as $e
+        | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end)
+      end;
+    map(
+      (epoch_of(.lane_report)) as $epoch
+      | (if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
+         elif .lane_state == "escalated" then "needs-coordinator"
+         elif .goal_startup == "pending" then "starting"
+         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null)) then "exited"
+         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
+         elif .lane_state == "working" then "working"
+         elif .lane_state == "done" then "done"
+         else "unknown" end) as $status
+      | (if $status == "needs-human" then 1
+         elif $status == "needs-coordinator" then 2
+         elif $status == "exited" then 3
+         elif $status == "stopped" then 4
+         elif $status == "starting" then 5
+         elif $status == "working" then 6
+         elif $status == "done" then 7
+         else 8 end) as $rank
+      | (if $epoch == null then $now else $epoch end) as $sortepoch
+      | (if $epoch == null then "-"
+         else
+           (if ($now - $epoch) < 0 then 0 else ($now - $epoch) end) as $a
+           | if $a < 60 then "\($a)s"
+             elif $a < 3600 then "\($a / 60 | floor)m"
+             elif $a < 86400 then "\($a / 3600 | floor)h\(pad2($a % 3600 / 60 | floor))m"
+             else "\($a / 86400 | floor)d\(pad2($a % 86400 / 3600 | floor))h"
+             end
+         end) as $age
+      | (if (.mode == "app") and ($status == "stopped" or $status == "working" or $status == "needs-human") and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $note
+      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) then .lane_report else null end) as $report_path
+      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: .name, at: .at, age: $age, note: ($note // ""), report_path: $report_path}
+    )
+    | sort_by([.rank, .sortepoch])
+  ' <<<"$lanes_json")
+
+  printf '%-17s %-20s %-18s %-6s %s\n' "STATUS" "LANE" "AT" "AGE" "NOTE"
+  while IFS=$'\x1f' read -r status name at age note report_path; do
+    if [ ${#note} -gt 60 ]; then
+      note="${note:0:57}..."
+    fi
+    if [ -n "$report_path" ] && { [ "$status" = "done" ] || [ "$status" = "needs-coordinator" ]; }; then
+      note="$note  $report_path"
+    fi
+    printf '%-17s %-20s %-18s %-6s %s\n' "$status" "$name" "$at" "$age" "$note"
+  done < <(jq -r '.[] | [.status, (.name | gsub("[\\t\\n\\r]"; " ")), .at, .age, (.note | gsub("[\\t\\n\\r]"; " ")), (.report_path // "")] | join("\u001f")' <<<"$rows_json")
   exit 0
 fi
 
