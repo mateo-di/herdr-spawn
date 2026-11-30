@@ -961,8 +961,8 @@ else
   printf '%s\n' 'SKIP: zsh is not installed'
 fi
 
-# A coordinator's name and color. RANDOM stays 0: red is requested unless the transcript says otherwise, and a
-# child that avoids red gets blue.
+# A coordinator's name and color. RANDOM stays 0: orange is requested unless the transcript says otherwise, and a
+# lane child never gets orange and avoids the coordinator's color, so it gets red.
 export BASH_ENV="$tmp/seed" XDG_STATE_HOME="$tmp/identity-state" GIT_CEILING_DIRECTORIES="$tmp"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
@@ -999,30 +999,36 @@ check_silent
 [[ ! -e $identity ]]
 printf '%s\n' 'PASS: ordinary spawns and callers without a Claude session ID request no coordinator identity'
 
+# Index 5 of the full list is orange; a lane never gets it, so the pick moves on to pink.
+printf '%s\n' 'unset RANDOM; RANDOM=5' >"$tmp/seed-orange"
+BASH_ENV="$tmp/seed-orange" run_spawn "${lane[@]}" claude id-never-orange "$prompt"
+check_claude_color id-never-orange pink
+printf '%s\n' 'PASS: a lane never gets orange'
+
 export CLAUDE_CODE_SESSION_ID
 CLAUDE_CODE_SESSION_ID=$(printf '%s' "$me" | tr 'a-f' 'A-F')
 (cd "$tmp/linked" && run_spawn "${lane[@]}" claude id-first "$prompt")
-check_request coord-main-repo.x red
+check_request coord-main-repo.x orange
 [[ -n $(find "$request" -prune -perm 0600) ]]
 [[ $(find "$identity" -type f) == "$request" ]]
-check_notice coord-main-repo.x red
-check_claude_color id-first blue
+check_notice coord-main-repo.x orange
+check_claude_color id-first red
 printf '%s\n' "PASS: a first lane requests the main repository's name and a color its child avoids"
 
 cp "$request" "$tmp/first-request"
 run_spawn "${lane[@]}" claude id-second "$prompt"
 cmp "$request" "$tmp/first-request"
-check_notice coord-main-repo.x red
-check_claude_color id-second blue
+check_notice coord-main-repo.x orange
+check_claude_color id-second red
 run_spawn claude id-later "$prompt"
-check_claude_color id-later blue
+check_claude_color id-later red
 check_silent
 jq -c '.done = true' "$tmp/first-request" >"$request"
 cp "$request" "$tmp/done-request"
 run_spawn "${lane[@]}" claude id-done "$prompt"
 cmp "$request" "$tmp/done-request"
 check_silent
-check_claude_color id-done blue
+check_claude_color id-done red
 printf '%s\n' 'PASS: the request is written once and repeated on each lane until it is done'
 
 transcript=$CLAUDE_CONFIG_DIR/projects/coordinator/$me.jsonl
@@ -1038,22 +1044,22 @@ check_claude_color id-transcript red
 rm "$request"
 printf '%s\n' "{\"type\":\"agent-color\",\"agentColor\":\"default\",\"sessionId\":\"$me\"}" >"$transcript"
 run_spawn "${lane[@]}" claude id-transcript-default "$prompt"
-jq -e '.color == "red"' "$request" >/dev/null
+jq -e '.color == "orange"' "$request" >/dev/null
 rm "$transcript" "$request"
 printf '%s\n' "PASS: the transcript color is requested and avoided; a value /color does not take is replaced"
 
 mkdir -p "$tmp/.-plain dir_1.é" "$tmp/---"
 (cd "$tmp/.-plain dir_1.é" && run_spawn "${lane[@]}" claude id-plain "$prompt")
-check_request coord-plaindir_1. red
+check_request coord-plaindir_1. orange
 rm "$request"
 (cd "$tmp/---" && run_spawn "${lane[@]}" claude id-unnamed "$prompt")
-check_request coord-session red
+check_request coord-session orange
 rm "$request"
 mkdir "$tmp/no-git"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 127' >"$tmp/no-git/git"
 chmod +x "$tmp/no-git/git"
 (cd "$tmp/linked" && PATH="$tmp/no-git:$PATH" run_spawn "${lane[@]}" claude id-no-git "$prompt")
-check_request coord-linked red
+check_request coord-linked orange
 rm "$request"
 printf '%s\n' 'PASS: outside git, or without it, the working directory names the coordinator'
 
@@ -1085,9 +1091,9 @@ rm "$identity"
 printf '%s\n' 'PASS: an unusable or unwritable request warns in one line and the lane still starts'
 
 HERDR_ENV=1 HERDR_PANE_ID=p-parent run_spawn "${lane[@]}" claude id-tui "$prompt"
-check_request coord-main-repo.x red
-check_notice coord-main-repo.x red
-check_claude_color id-tui blue
+check_request coord-main-repo.x orange
+check_notice coord-main-repo.x orange
+check_claude_color id-tui red
 # Let the detached watcher end before the directory goes.
 for _ in $(seq 50); do
   ! grep -Fq 'is gone' "$XDG_STATE_HOME/herdr-spawn/watch-p-parent.log" 2>/dev/null || break
