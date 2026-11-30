@@ -378,3 +378,26 @@ test('board treats empty listings as failures and survives nameless lanes', asyn
   assert.doesNotMatch(r.stdout, /[\u202e\u200b\u00ad\u{e0041}]/u);
   assert.match(r.stdout, /x y z w v/);
 });
+
+test('board shows a working lane with its last milestone note and report path', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-milestone-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const now = Math.floor(Date.now() / 1000);
+  const copy = `/tmp/herdr-spawn-reports-1000/${now - 30}-1-2.md`;
+  const db = {
+    ms: { pane_id: 'pMs', name: 'msLane', agent: 'claude', agent_status: 'working',
+      tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_note: 'schema migrated', lane_report: copy, goal_startup: 'ready' } },
+    plain: { pane_id: 'pPlain', name: 'plainLane', agent: 'claude', agent_status: 'working',
+      tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_note: 'busy', lane_report: `${now - 5}-3-4`, goal_startup: 'ready' } },
+  };
+  const dbFile = join(root, 'db.json');
+  await writeFile(dbFile, JSON.stringify(db));
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: dbFile, HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
+  const { stdout } = await run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 });
+  const ms = stdout.split('\n').find(l => l.includes('msLane'));
+  assert.match(ms, /^working\s/);
+  assert.ok(ms.includes(`schema migrated  ${copy}`), ms);
+  const plain = stdout.split('\n').find(l => l.includes('plainLane'));
+  assert.ok(!plain.includes('/'), plain);
+});

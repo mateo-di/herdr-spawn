@@ -113,19 +113,19 @@ while :; do
   while [ $i -lt ${#lines[@]} ]; do
     line=${lines[$i]}
     IFS=$'\t' read -r kind lane report msg <<<"$line"
-    if [ "$kind" = "escalation" ]; then
+    if [ "$kind" = "escalation" ] || [ "$kind" = "milestone" ]; then
       lrc=0
       laneinfo=$(hc get "$lane" --json 2>/dev/null) || lrc=$?
       if [ $lrc -eq 3 ]; then
-        # The lane is gone; nobody waits for its escalation.
-        log "lane $lane is gone for queued escalation"
+        # The lane is gone; nobody waits for its notice.
+        log "lane $lane is gone for queued $kind"
         i=$((i + 1))
         continue
       fi
       if [ $lrc -ne 0 ]; then
         # Retryable: put this line and every unsent line back on the queue; counts toward giving up.
         sendfails=$((sendfails + 1))
-        log "hc get $lane failed ($lrc) for a queued escalation"
+        log "hc get $lane failed ($lrc) for a queued $kind"
         j=$i
         while [ $j -lt ${#lines[@]} ]; do
           printf '%s\n' "${lines[$j]}" >>"$queue"
@@ -135,9 +135,10 @@ while :; do
       fi
       ls_state=$(printf '%s' "$laneinfo" | jq -r '.labels.lane_state // empty' 2>/dev/null || true)
       ls_report=$(printf '%s' "$laneinfo" | jq -r '.labels.lane_report // empty' 2>/dev/null || true)
-      if [ "$ls_state" != "escalated" ] || [ "$ls_report" != "$report" ]; then
+      # A milestone is stale once the lane declared again (the later notice supersedes it).
+      if { [ "$kind" = "escalation" ] && [ "$ls_state" != "escalated" ]; } || [ "$ls_report" != "$report" ]; then
         # Stale: the coordinator already answered, or the lane moved on.
-        log "dropped stale escalation on $lane"
+        log "dropped stale $kind on $lane"
         i=$((i + 1))
         continue
       fi
