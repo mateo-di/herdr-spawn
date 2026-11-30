@@ -446,6 +446,7 @@ run_spawn() {
   : >"$TEST_CALLS"
   : >"$TEST_TIMEOUTS"
   : >"$TEST_STATUS"
+  printf '%s\n' "$@" >"$tmp/spawned"
   bash "$script" "$@" >/dev/null 2>"$err"
 }
 calls() { # <jq args...> <filter over the array of calls>
@@ -465,7 +466,9 @@ uuid=abcdef12-3456-4abc-8abc-123456789abc
 
 # shellcheck disable=SC2016 # jq variables.
 check_claude_color() { # <name> <color>
-  calls --arg name "$1" --arg color "$2" --arg id "$uuid" '
+  local session=$1
+  if grep -qx -- --lane "$tmp/spawned"; then session=lane-$1; fi
+  calls --arg name "$session" --arg color "$2" --arg id "$uuid" '
     map([.app, .via]) == [["claude", ""], ["claude", ""]]
     and .[0].argv == ["-p", "--safe-mode", "--setting-sources", "user", "-n", $name, "--session-id", $id, "/color " + $color]
     and .[1].argv[:2] == ["--resume", $id]'
@@ -477,7 +480,7 @@ check_claude() {
   calls '.[1].argv[2:] == ["-n", "cc-plain", $brief]'
   run_spawn --tab "$tmp/work tree" --lane driver --goal "$goal" claude cc-lane "$prompt"
   check_claude_color cc-lane red
-  calls --arg file "$(goal_dir)/brief.md" '.[1].argv[2:] == ["--model", "opus", "-n", "cc-lane",
+  calls --arg file "$(goal_dir)/brief.md" '.[1].argv[2:] == ["--model", "opus", "-n", "lane-cc-lane",
     "--append-system-prompt-file", $file, "/goal \($goal) (brief: \($file))"]'
 }
 # shellcheck disable=SC2016 # jq variables.
@@ -603,7 +606,7 @@ check_claude_color cc-custom red
 calls '.[1].argv[2:] == ["-n", "cc-custom", "--model", "opus", $brief]'
 run_spawn "${lane[@]}" claude-opus cc-custom-lane "$prompt"
 check_claude_color cc-custom-lane red
-calls --arg file "$(goal_dir)/brief.md" '.[1].argv[2:5] == ["-n", "cc-custom-lane", "--model"] and (.[1].argv | length) == 7'
+calls --arg file "$(goal_dir)/brief.md" '.[1].argv[2:5] == ["-n", "lane-cc-custom-lane", "--model"] and (.[1].argv | length) == 7'
 run_spawn claude-back cc-back "$prompt"
 # shellcheck disable=SC2016 # jq variables.
 calls 'map(.argv) == [["--resume", "abc", "-n", "cc-back", $brief]]'
@@ -705,7 +708,7 @@ check_codex() {
     ["resume", "--model", "gpt-6-luna", "--", "test-thread", $brief]]'
   grep -Fq -- "$(printf %q "$helper") --name-only" "$TEST_ARGS"
   run_spawn "${lane[@]}" codex cx-lane "$prompt"
-  calls --arg file "$(goal_dir)/brief.md" 'length == 1 and .[0].argv[1:] == [$file, $goal, "cx-lane", "gpt-6.1-terra"]
+  calls --arg file "$(goal_dir)/brief.md" 'length == 1 and .[0].argv[1:] == [$file, $goal, "lane-cx-lane", "gpt-6.1-terra"]
     and (.[0].argv[0] | test("/\\.startup\\.[A-Za-z0-9]+$"))'
   grep -Fxq 'goal_startup=ready' "$TEST_LABEL"
 }
@@ -770,7 +773,7 @@ check_opencode() {
     and (.[0].config | endswith("/opencode.json")) and .[0].config == .[1].config'
   run_spawn "${lane[@]}" opencode oc-lane "$prompt"
   calls --arg dir "$dir" --arg config "$(goal_dir)/opencode.json" --rawfile composed "$(goal_dir)/brief.md" "$jq_defs"'
-    parsed | map(.argv) == [["api", "--standalone", "session.create", "--data", created("oc-lane")],
+    parsed | map(.argv) == [["api", "--standalone", "session.create", "--data", created("lane-oc-lane")],
       ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", ($composed | sub("\n+$"; ""))]]
     and all(.[]; .config == $config)'
 }
@@ -844,7 +847,7 @@ check_omp() {
   run_spawn --task simple omp omp-routed "$prompt"
   calls '.[0].argv[-3:] == ["--model", "openai-codex/gpt-6.1-terra", $brief]'
   run_spawn "${lane[@]}" omp omp-lane "$prompt"
-  calls --arg dir "$adapters" --arg file "$(goal_dir)/brief.md" 'map([.session_name, .argv]) == [["omp-lane",
+  calls --arg dir "$adapters" --arg file "$(goal_dir)/brief.md" 'map([.session_name, .argv]) == [["lane-omp-lane",
     ["--model", "openai-codex/gpt-6.1-terra", "--no-title", "-e", $dir + "/herdr-spawn.ts", "--goal", $goal,
      "--append-system-prompt", $file, "-e", $dir + "/herdr-lanes.ts"]]]'
   run_spawn "${lane[@]}" --model default omp omp-default "$prompt"
@@ -852,6 +855,24 @@ check_omp() {
 }
 check_omp
 printf '%s\n' 'PASS: oh-my-pi receives the name and the naming extension, with model routing and lane goals unchanged'
+
+# A lane's native session name starts with lane-, once; the name Herdr knows it by stays as given.
+herdr_name() { sed -n '/^--name$/{n;p;}' "$TEST_ARGS"; }
+for name in foo lane-foo; do
+  run_spawn "${lane[@]}" claude "$name" "$prompt"
+  calls 'map(.argv | .[index("-n") + 1]) == ["lane-foo", "lane-foo"]'
+  [[ $(herdr_name) == "$name" ]]
+  TEST_APP=codex run_spawn "${lane[@]}" codex "$name" "$prompt"
+  calls 'map(.argv[3]) == ["lane-foo"]'
+  [[ $(herdr_name) == "$name" ]]
+  run_spawn "${lane[@]}" opencode "$name" "$prompt"
+  calls '(.[0].argv[-1] | fromjson | .title) == "lane-foo" and (.[1].argv | index("--session") != null)'
+  [[ $(herdr_name) == "$name" ]]
+  run_spawn "${lane[@]}" omp "$name" "$prompt"
+  calls 'map(.session_name) == ["lane-foo"]'
+  [[ $(herdr_name) == "$name" ]]
+done
+printf '%s\n' 'PASS: a lane gets a lane- session name in every harness, never doubled, and keeps its Herdr name'
 
 # The child marks startup after a slow naming step; no path may query its status before that.
 export TEST_ASYNC=1 TEST_STEP_DELAY=1

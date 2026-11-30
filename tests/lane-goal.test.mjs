@@ -380,6 +380,10 @@ for (const surface of ['herdr', 'hc']) {
       }
     }
     assert.match(placements[second].line, /--model-id vendor\/custom:v2/);
+    // A subtask is a lane: its session name is prefixed, the name Herdr knows it by is not.
+    assert.equal(placements[first].name, 'sub-first');
+    assert.match(placements[first].line, / -n lane-sub-first /);
+    assert.match(placements[fourth].line, /HERDR_SPAWN_SESSION_NAME=lane-sub-fourth /);
 
     const beforeInvalid = await readFile(db, 'utf8');
     for (const [opts, agent, message, extra] of [
