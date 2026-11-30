@@ -53,7 +53,8 @@ templates() {
       printf '%s custom %s\n' "$a" "$t"
     done <"$conf"
   fi
-  printf '%s\n' 'claude builtin claude {modelarg} -n {name} {prompt}' 'codex builtin codex {modelarg} {prompt}' \
+  # Codex runs without its shared daemon, whose commands and hooks would see another terminal's environment.
+  printf '%s\n' 'claude builtin claude {modelarg} -n {name} {prompt}' 'codex builtin codex --no-daemon {modelarg} {prompt}' \
     'opencode builtin opencode --prompt {prompt}' \
     'omp builtin HERDR_SPAWN_SESSION_NAME={name} omp --no-title -e {adapters}/omp/herdr-spawn.ts --config {adapters}/omp/herdr-spawn.yml {modelarg} {prompt}' \
     'lane:claude builtin claude {modelarg} -n {name} --append-system-prompt-file {promptfile} {slashgoal}' \
@@ -572,7 +573,7 @@ name_codex() {
   local plain command condition
   plain=$(expand "$template") || die "could not prepare the $key launch"
   # shellcheck disable=SC2016 # The child shell holds the arrays.
-  command=$(expand 'codex "${herdr_spawn_before[@]}" {modelarg} "${herdr_spawn_after[@]}" {prompt}') ||
+  command=$(expand 'codex --no-daemon "${herdr_spawn_before[@]}" {modelarg} "${herdr_spawn_after[@]}" {prompt}') ||
     die "could not prepare the $key launch"
   condition="[[ \$(command -v codex) = /* ]] && herdr_spawn_app=codex"
   condition+=" && herdr_spawn_id=\$(node $(printf %q "$scriptdir/codex-lane.mjs") --name-only $name"
