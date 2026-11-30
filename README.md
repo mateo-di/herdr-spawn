@@ -12,6 +12,7 @@ An Opus coordinator in the Herdr app runs two tickets as driver lanes, each in i
 - `jq`
 - A bash- or zsh-compatible shell in the pane (the launch line uses `$(cat …)`)
 - For built-in Codex lanes: Codex CLI 0.171.0 (native goal startup verified on this version) and Node.js 18+ on the child shell's `PATH`. Ordinary Codex launches use the same Node.js to name the session and start unnamed without it
+- A Codex CLI that accepts `--no-daemon`, which built-in ordinary and lane Codex launches pass (lanes verified on 0.171.0, ordinary launches on 0.172.0)
 - Optional, for a Claude child's color: `uuidgen` or `/proc/sys/kernel/random/uuid` on the caller's host
 - Optional, for a Claude child's color and a titled OpenCode session: `claude` or `opencode` as an executable on the child shell's `PATH`, and `timeout`, or `perl` when the caller's host has no `timeout`
 - Optional, for a Claude coordinator's own name and color: Claude Code 2.1.326 or newer with mods on, and this plugin installed at 3.2.0 or newer
@@ -28,18 +29,32 @@ claude plugin install herdr-spawn@herdr-spawn
 
 A Claude Code session started before a plugin update keeps the skill it loaded until it is restarted, so restart open sessions after updating. `spawn.sh` warns on stderr when it runs from a copy other than the one `installed_plugins.json` records, but only versions that contain that check can warn, so the restart is still needed.
 
+Codex, OpenCode and oh-my-pi read the skill from a clone. One clone serves all three: clone once, then run the other two commands of each harness you use.
+
 Codex:
 
 ```bash
 git clone https://github.com/mateo-di/herdr-spawn
+mkdir -p ~/.codex/skills
 ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.codex/skills/herdr-spawn
 ```
+
+In the Herdr app, a Codex caller in the `workspace-write` sandbox needs `network_access = true` under `[sandbox_workspace_write]` for `hc` (without it: `cannot open core lock: Read-only file system`). `spawn.sh` also writes under `~/.local/state/herdr-spawn`, which that sandbox mounts read-only, so `spawn.sh` fails there unless it runs outside the sandbox.
 
 OpenCode:
 
 ```bash
 git clone https://github.com/mateo-di/herdr-spawn
+mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.config/opencode/skills/herdr-spawn
+```
+
+oh-my-pi:
+
+```bash
+git clone https://github.com/mateo-di/herdr-spawn
+mkdir -p ~/.omp/agent/skills
+ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.omp/agent/skills/herdr-spawn
 ```
 
 ## Usage
@@ -153,6 +168,26 @@ Stop hooks enforce both roles. Each one calls `scripts/lane-stop-check.sh`, whic
 
 In Claude Code, `hooks/coordinator-ask.sh` denies AskUserQuestion while one of the coordinator's lanes is working or escalated, because an open dialog blocks every lane notice; the coordinator asks in plain text instead.
 
+The Codex entry in `~/.codex/hooks.json`, with the path of your clone (merge it with any hooks already there):
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/absolute/path/to/herdr-spawn/hooks/lane-stop.sh", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex asks you to review a new hook at its next start, and the hook does not run until you trust it. A lane started before that fails goal startup on the review prompt.
+
+Start a Codex coordinator with `codex --no-daemon`, and an OpenCode coordinator with `opencode --standalone` in addition to the `plugins` entry. Otherwise Codex commands and hooks, or the OpenCode plugin, see whichever terminal started the shared server: the coordinator is not held, and in Codex its lanes report to that other terminal.
+
 ## Coordination
 
 A Claude Code caller with a `claude` child talks to it through SendMessage in both directions. For a `claude` child, `spawn.sh` first marks the start folder's repository as trusted in Claude Code, so later sessions there apply that repo's project MCP servers and allow rules without a prompt. Every other pair uses Herdr (`herdr agent prompt`, `wait`, `read`), as described by the built-in `herdr` skill, or in the Herdr app herdr-core (`hc send`, `wait`, `read`). A child that shows an approval or startup dialog waits for the user to answer it in its pane.
@@ -164,7 +199,7 @@ A Claude Code caller with a `claude` child talks to it through SendMessage in bo
 | Agent | Template |
 |---|---|
 | `claude` | `claude -n {name} {prompt}`, with `--resume <id>` of the colored session |
-| `codex` | `codex {prompt}`, or `codex resume` of the named thread with `{prompt}` |
+| `codex` | `codex --no-daemon {prompt}`, or `codex --no-daemon resume` of the named thread with `{prompt}` |
 | `opencode` | `opencode --prompt {prompt}`, with `--session <id>` of the titled session |
 | `omp` | `HERDR_SPAWN_SESSION_NAME={name} omp --no-title -e {adapters}/omp/herdr-spawn.ts --config {adapters}/omp/herdr-spawn.yml {prompt}` |
 
@@ -183,12 +218,12 @@ Override a default or add an agent in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn
 # a wrapper script
 claude  my-claude-wrapper -n {name} {prompt}
 # a shell alias or function works too: the pane's interactive shell resolves it
-codex   my-codex-alias {prompt}
+codex   my-codex-alias --no-daemon {prompt}
 # a new agent
 gemini  gemini -i {prompt}
 ```
 
-The line is typed into the pane's interactive shell with `herdr pane run`, which is why wrappers, aliases and functions apply (`herdr agent start` runs the bare executable instead). In the Herdr app the new pane runs it with `$SHELL -ic`, for the same reason. The built-in Codex lane adapter uses the `codex` executable on that shell's `PATH` for both steps. To use a shell alias, function, or custom launch flow instead, set a `lane:codex` entry; that fully replaces the adapter and is responsible for naming and native goal setup. An ordinary launch through an alias or function needs no entry: it starts as `codex {prompt}`, unnamed. Codex treats a positional `/goal …` argument as ordinary text.
+The line is typed into the pane's interactive shell with `herdr pane run`, which is why wrappers, aliases and functions apply (`herdr agent start` runs the bare executable instead). In the Herdr app the new pane runs it with `$SHELL -ic`, for the same reason. The built-in Codex lane adapter uses the `codex` executable on that shell's `PATH` for both steps. To use a shell alias, function, or custom launch flow instead, set a `lane:codex` entry; that fully replaces the adapter and is responsible for naming and native goal setup. An ordinary launch through an alias or function needs no entry: it starts as `codex --no-daemon {prompt}`, unnamed. A custom `codex` template should pass `--no-daemon` too. Codex treats a positional `/goal …` argument as ordinary text.
 
 ### Model routing
 
