@@ -296,7 +296,8 @@ printf '%s\n' 'PASS: a Claude child marks its start repo trusted before launch'
 
 out=$(TEST_APP=codex bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --task mechanical codex codex-small "$tmp/prompt")
 [[ $out == 't-child codex-small codex idle' ]]
-jq -es '.[-1].argv == ["resume", "--model", "gpt-6-luna", "--", "test-thread", "Test brief"]' "$TEST_CALLS" >/dev/null
+jq -es '.[-1].argv == ["--no-daemon", "resume", "--model", "gpt-6-luna", "--", "test-thread", "Test brief"]' \
+  "$TEST_CALLS" >/dev/null
 printf '%s\n' 'PASS: ordinary Codex receives the model before the prompt'
 
 TEST_TAB='' assert_spawn --tab "$tmp/work tree"
@@ -755,10 +756,11 @@ helper=$root/skills/herdr-spawn/scripts/codex-lane.mjs
 # shellcheck disable=SC2016 # jq variables.
 check_codex() {
   run_spawn codex cx-plain "$prompt"
-  calls 'map([.app, .argv]) == [["node", ["--name-only", "cx-plain"]], ["codex", ["resume", "--", "test-thread", $brief]]]'
+  calls 'map([.app, .argv]) == [["node", ["--name-only", "cx-plain"]],
+    ["codex", ["--no-daemon", "resume", "--", "test-thread", $brief]]]'
   run_spawn --task mechanical codex cx-routed "$prompt"
   calls 'map(.argv) == [["--name-only", "cx-routed", "gpt-6-luna"],
-    ["resume", "--model", "gpt-6-luna", "--", "test-thread", $brief]]'
+    ["--no-daemon", "resume", "--model", "gpt-6-luna", "--", "test-thread", $brief]]'
   grep -Fq -- "$(printf %q "$helper") --name-only" "$TEST_ARGS"
   run_spawn "${lane[@]}" codex cx-lane "$prompt"
   calls --arg file "$(goal_dir)/brief.md" 'length == 1 and .[0].argv[1:] == [$file, $goal, "cx-lane", "gpt-6.1-terra"]
@@ -770,12 +772,12 @@ check_codex_fallback() {
   local code
   for code in 1 127; do
     TEST_NODE_EXIT=$code run_spawn --task mechanical codex cx-fallback "$prompt"
-    calls 'length == 2 and .[1].app == "codex" and .[1].argv == ["--model", "gpt-6-luna", $brief]'
+    calls 'length == 2 and .[1].app == "codex" and .[1].argv == ["--no-daemon", "--model", "gpt-6-luna", $brief]'
     grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
     grep -Fq 'codex-lane: test failure' "$TEST_PANE"
   done
   TEST_CODEX_WRAPPER=1 run_spawn codex cx-wrapper "$prompt"
-  calls 'map([.app, .via, .argv]) == [["codex", "wrapper", [$brief]]]'
+  calls 'map([.app, .via, .argv]) == [["codex", "wrapper", ["--no-daemon", $brief]]]'
   grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
 }
 run_path() { # <app|tui> <agent> <name>
