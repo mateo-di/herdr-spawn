@@ -66,7 +66,7 @@ Before spawning the second child on one task, write a lanes doc next to the hand
 A root lane gets one worktree and branch, created before spawning by the repo's rules, and one new tab:
 
 ```bash
-spawn.sh --tab <worktree> --lane <unit|driver> --goal "<objective and done criterion>" [--task <class>] [--model <id|default>] <agent> <name> <prompt-file>
+spawn.sh --tab <worktree> [--space <id>] --lane <unit|driver> --goal "<objective and done criterion>" [--task <class>] [--model <id|default>] <agent> <name> <prompt-file>
 spawn.sh --subtask-of <root-name-or-id> --goal "<objective and done criterion>" [--task <class>] [--model <id|default>] <agent> <name> <prompt-file>
 ```
 
@@ -105,7 +105,7 @@ Each harness's stop hook runs `scripts/lane-stop-check.sh`: a lane can't stop wh
 
 ## Layout
 
-For ordinary launches without `--tab`, the TUI keeps the caller's tab in an even grid (1 → 2 columns → 2×2 → 3×2 → 3×3). In the Herdr app the ordinary child joins your tab as your sub-agent. The optional `<pane-id> <right|down>` arguments explicitly split a pane for an ordinary launch instead. `--tab` opens a new tab in your workspace (in the app, your space), labelled with the child's name, without taking focus. In the app the name needs `herdr-app` on your host showing that tab; otherwise the tab keeps its number. For lanes, use `--tab` for the root and `--subtask-of` to split in that root's tab.
+For ordinary launches without `--tab`, the TUI keeps the caller's tab in an even grid (1 → 2 columns → 2×2 → 3×2 → 3×3). In the Herdr app the ordinary child joins your tab as your sub-agent. The optional `<pane-id> <right|down>` arguments explicitly split a pane for an ordinary launch instead. `--tab` opens a new tab in your workspace (in the app, your space), labelled with the child's name, without taking focus. Add `--space <id>` to open it in a different space or workspace instead of the caller's; the caller chooses which one organizes their work. In the app the name needs `herdr-app` on your host showing that tab; otherwise the tab keeps its number. For lanes, use `--tab` for the root and `--subtask-of` to split in that root's tab.
 
 ## Steps
 

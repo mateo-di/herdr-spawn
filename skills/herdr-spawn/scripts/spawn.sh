@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: spawn.sh [--tab <dir> [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>]
+# Usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>]
 #                 [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]
 # Splits a sibling pane, types the agent's launch line into its interactive shell (so wrappers, aliases and
 # functions apply, and `$(cat file)` expands there), waits for Herdr to detect the agent, names it, and prints
@@ -79,8 +79,8 @@ pick() {
       end'
 }
 
-usage="usage: spawn.sh [--tab <dir> [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>] [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]"
-tabpath="" tabdir="" lane="" goal="" root_ref="" task_class="" model_option=""
+usage="usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>] [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]"
+tabpath="" tabdir="" lane="" goal="" root_ref="" task_class="" model_option="" space_option=""
 model_pattern='^[A-Za-z0-9][A-Za-z0-9._+@:-]*(/[A-Za-z0-9][A-Za-z0-9._+@:-]*)*$'
 valid_model() { local LC_ALL=C; [[ $1 =~ $model_pattern ]]; }
 absolute_dir() { CDPATH='' cd "$@" && printf '%s.' "$PWD"; }
@@ -105,6 +105,11 @@ while [ $# -gt 0 ]; do
       [[ -n $2 && $2 != -* ]] || die "--subtask-of needs a root lane name or ID"
       root_ref=$2
       shift 2 ;;
+    --space)
+      [ $# -ge 2 ] || die "$usage"
+      [[ -n $2 && $2 != -* ]] || die "$usage"
+      space_option=$2
+      shift 2 ;;
     --task)
       [ $# -ge 5 ] || die "$usage"
       case $2 in mechanical|simple|complex|exceptional|fact-check) task_class=$2 ;;
@@ -120,7 +125,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -n "$root_ref" ]; then
-  [ -z "$tabpath$lane" ] && [ $# -eq 3 ] || die "--subtask-of does not combine with --tab, --lane, or an explicit split"
+  [ -z "$tabpath$lane$space_option" ] && [ $# -eq 3 ] || die "--subtask-of does not combine with --tab, --lane, --space, or an explicit split"
   lane=unit
 elif [ -n "$lane" ]; then
   [ -n "$tabpath" ] || die "--lane needs --tab <dir>"
@@ -130,6 +135,7 @@ elif [ -n "$tabpath" ]; then
   tabdir=$(absolute_dir -- "$tabpath") || die "could not resolve --tab directory: $tabpath"
   tabdir=${tabdir%.}
 fi
+[ -z "$space_option" ] || [ -n "$tabpath" ] || die "$usage"
 [ -z "$goal" ] || [ -n "$lane" ] || die "--goal needs --lane or --subtask-of"
 [ -z "$lane" ] || [ -n "$goal" ] || die "a lane needs --goal \"<objective with its done criterion>\""
 [ $# -eq 3 ] || { [ $# -eq 5 ] && [ -z "$tabdir" ]; } || die "$usage"
@@ -683,14 +689,26 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
       label_owner="coordinator terminal $HC_TERMINAL_ID"
       no_tab_hint='; use --tab or start from a tab created in Herdr App'
     fi
-    space=$(jq -er '.labels["herdr.space"] | strings | select(length > 0)' <<<"$placement") ||
-      die "$label_owner has no herdr.space label; open it in Herdr first"
+    if [ -n "$space_option" ]; then
+      space=$space_option
+    else
+      space=$(jq -er '.labels["herdr.space"] | strings | select(length > 0)' <<<"$placement") ||
+        die "$label_owner has no herdr.space label; open it in Herdr first"
+    fi
     if [ -n "$tabdir" ]; then
       # The app creates unknown tab IDs from labels but does not label tabs it assigns itself.
       tab="tbspawn-$(date +%s)-$$-$RANDOM"
     else
       tab=$(jq -er '.labels["herdr.tab"] | strings | select(length > 0)' <<<"$placement") ||
         die "$label_owner has no herdr.tab label$no_tab_hint"
+    fi
+    if [ -n "$space_option" ]; then
+      app=(herdr-app)
+      command -v timeout >/dev/null && app=(timeout 5 herdr-app)
+      if command -v herdr-app >/dev/null && spaces=$("${app[@]}" ls 2>/dev/null); then
+        jq -e --arg id "$space_option" 'any(.spaces[]?; .id == $id)' <<<"$spaces" >/dev/null 2>&1 ||
+          die "space $space_option not found"
+      fi
     fi
     shell=${SHELL:-/bin/sh}
     prepare_launch
@@ -768,7 +786,11 @@ prepare_launch
 
 if [ -n "$tabdir" ]; then
   tabcmd=(herdr tab create)
-  [ -z "${HERDR_WORKSPACE_ID:-}" ] || tabcmd+=(--workspace "$HERDR_WORKSPACE_ID")
+  if [ -n "$space_option" ]; then
+    tabcmd+=(--workspace "$space_option")
+  elif [ -n "${HERDR_WORKSPACE_ID:-}" ]; then
+    tabcmd+=(--workspace "$HERDR_WORKSPACE_ID")
+  fi
   pane=$("${tabcmd[@]}" --cwd "$tabdir" --label "$name" --no-focus | jq -r '.result.root_pane.pane_id')
   { [ -n "$pane" ] && [ "$pane" != null ]; } || die "tab create returned no pane id"
 else
