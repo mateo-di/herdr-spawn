@@ -215,9 +215,9 @@ case ${1:-} in
   ls)
     tab=$(sed -n 's/^herdr\.tab=//p' "$TEST_ARGS")
     if [ "$TEST_UI_SHOWS_TAB" = 1 ]; then
-      jq -nc --arg tab "$tab" '{spaces: [{id: "sp-parent", tabs: [{id: $tab}]}]}'
+      jq -nc --arg tab "$tab" '{spaces: [{id: "sp-parent", tabs: [{id: $tab}]}, {id: "sp-other", tabs: []}]}'
     else
-      jq -nc '{spaces: [{id: "sp-parent", tabs: []}]}'
+      jq -nc '{spaces: [{id: "sp-parent", tabs: []}, {id: "sp-other", tabs: []}]}'
     fi
     exit 0
     ;;
@@ -305,6 +305,62 @@ tab=$(sed -n 's/^herdr\.tab=//p' "$TEST_ARGS")
 grep -Fxq "$tmp/work tree" "$TEST_ARGS"
 grep -Fq -- '--model sonnet' "$TEST_ARGS"
 printf '%s\n' 'PASS: new-tab lane needs only the parent space, gets its own tab, and uses the requested cwd'
+
+# --space opens the new tab in a chosen space instead of the caller's.
+: >"$TEST_ARGS"
+: >"$TEST_UI"
+err="$tmp/space-err"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --space sp-other claude space-app "$tmp/prompt" 2>"$err")
+[[ $out == 't-child space-app test-agent idle' ]]
+grep -Fxq 'herdr.space=sp-other' "$TEST_ARGS"
+grep -Fq 'herdr.tab=tbspawn-' "$TEST_ARGS"
+if grep -Fq 'could not check' "$err"; then exit 1; fi
+printf '%s\n' 'PASS: --space sets herdr.space and a fresh tab in a space the window lists'
+
+# An unknown space fails before any terminal starts when the window shows the caller.
+: >"$TEST_ARGS"
+if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --space sp-unknown claude space-unknown "$tmp/prompt" 2>&1); then exit 1; fi
+[[ $out == *"space sp-unknown not found"* ]]
+[[ ! -s "$TEST_ARGS" ]]
+printf '%s\n' 'PASS: an unknown --space fails before starting any terminal'
+
+# A caller whose space the window does not list (another host) launches unchecked, with a warning.
+saved_space=$TEST_SPACE
+TEST_SPACE=sp-caller
+: >"$TEST_ARGS"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --space sp-elsewhere claude space-elsewhere "$tmp/prompt" 2>"$err")
+[[ $out == 't-child space-elsewhere test-agent idle' ]]
+grep -Fxq 'herdr.space=sp-elsewhere' "$TEST_ARGS"
+grep -Fq "could not check space sp-elsewhere in this host's Herdr App window; launching anyway" "$err"
+TEST_SPACE=$saved_space
+printf '%s\n' 'PASS: --space launches with a warning when the window does not show the caller'
+
+# Without herdr-app on PATH the placement still uses the chosen space.
+mkdir -p "$tmp/noui"
+for tool in hc jq test-launch test-status; do ln -s "$tmp/bin/$tool" "$tmp/noui/$tool"; done
+ln -s "$(command -v date)" "$tmp/noui/date"
+: >"$TEST_ARGS"
+out=$(PATH="$tmp/noui:/usr/bin:/bin" bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --space sp-parent claude space-noui "$tmp/prompt" 2>"$err")
+[[ $out == 't-child space-noui test-agent idle' ]]
+grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
+grep -Fq 'could not check space sp-parent' "$err"
+printf '%s\n' 'PASS: --space works without herdr-app on PATH, with a warning'
+
+# --space is only valid with --tab.
+: >"$TEST_ARGS"
+if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --space sp-parent claude space-notab "$tmp/prompt" 2>&1); then exit 1; fi
+[[ $out == *"--space needs --tab"* ]]
+[[ ! -s "$TEST_ARGS" ]]
+if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --subtask-of root --space sp-parent claude space-subtask "$tmp/prompt" 2>&1); then exit 1; fi
+[[ ! -s "$TEST_ARGS" ]]
+printf '%s\n' 'PASS: --space without --tab or with --subtask-of is rejected'
+
+# Omitting --space keeps the caller's space.
+: >"$TEST_ARGS"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" claude space-default "$tmp/prompt")
+[[ $out == 't-child space-default test-agent idle' ]]
+grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
+printf '%s\n' 'PASS: a plain --tab launch keeps the caller space without --space'
 
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --task complex opencode routed "$tmp/prompt")
 [[ $out == 't-child routed test-agent idle' ]]
