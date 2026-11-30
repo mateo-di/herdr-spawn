@@ -1,27 +1,29 @@
 #!/usr/bin/env bash
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
-#                           lane.sh escalate "<one-line summary>" <question-file> | working
+#                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
 #       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
-# guessing it, and otherwise only talks to herdr. done and escalate copy the lane's report file into a private
-# per-user directory under /tmp before setting any token, so the report outlives its pane and lane_report carries
+# guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
+# but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
+# and milestone copy the lane's report file into a private per-user directory under /tmp before setting any token,
+# so the report outlives its pane and lane_report carries
 # the copy's path. Most lane sandboxes can write there (Codex workspace-write includes /tmp); a read-only one
-# cannot, and such a lane cannot report done. Both also set lane_note (the summary on one line, capped at 76
+# cannot, and such a lane cannot report done. All three also set lane_note (the summary on one line, capped at 76
 # characters plus "..." because herdr cuts a token value at 79 silently); every call sets lane_report afresh (a
-# stamp, or that copy's path for done and escalate), which is how lanes-watch.sh sees a new declaration and queues
-# the notice. reply sends the coordinator's answer to a lane, marks it working again and makes sure the
+# stamp, or that copy's path for done, escalate and milestone), which is how lanes-watch.sh sees a new declaration
+# and queues the notice. reply sends the coordinator's answer to a lane, marks it working again and makes sure the
 # coordinator's watcher runs. Needs HERDR_PANE_ID, LANE_COORDINATOR and LANE_MODE in a lane (spawn.sh --lane
 # exports the last two). spawn.sh records each TUI lane in goals/<id>/lane.json with its Herdr agent_session; a
 # Herdr restart drops the names, tokens and the lane's LANE_* exports, so restore re-applies them in the
 # coordinator, and a lane without the exports reads its pane tokens or restores itself from that record.
 # In the Herdr app (HERDR_ENV not 1, HC_TERMINAL_ID set) the same state lives in hc labels on the lane's terminal.
-# No watcher runs there, so done and escalate send the notice to the coordinator themselves (or queue it for a
+# No watcher runs there, so done, escalate and milestone send the notice to the coordinator themselves (or queue it for a
 # detached deliverer when the coordinator is busy), and hc notes the parent when a child is blocked, errors or exits.
 # Needs HC_TERMINAL_ID, LANE_COORDINATOR and LANE_MODE in a lane.
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 command -v jq >/dev/null || die "jq is required"
@@ -34,7 +36,7 @@ fi
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 statedir=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
 
-# One stamp per call. reply and working report it plainly; done and escalate replace it with their report copy.
+# One stamp per call. reply and working report it plainly; done, escalate and milestone replace it with their report copy.
 stamp=$(date +%s)-$$-$RANDOM
 report=$stamp
 
@@ -168,7 +170,7 @@ note() {
 }
 
 case $cmd in
-  done|escalate)
+  done|escalate|milestone)
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
     ;;
   working) [ $# -eq 1 ] || die "$usage" ;;
@@ -353,7 +355,7 @@ if [ "$cmd" = board ]; then
       | (if (.mode == "app") and ($status | IN("stopped","working","needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $rawnote
       | (($rawnote // "") | clean) as $n1
       | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
-      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status == "done" or $status == "needs-coordinator") then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
+      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
       | (.name // "" | clean) as $name
       | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at // "" | clean), age: $age, note: $note}
     )
@@ -378,6 +380,7 @@ if [ "$app" = 1 ]; then
   fi
   state="done"
   if [ "$cmd" = escalate ]; then state=escalated; fi
+  if [ "$cmd" = milestone ]; then state=working; fi
   report=$(store_report "$3") || exit 1
   n=$(note "$2" | tr -d '[:cntrl:]')
   info=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null) || info='{}'
@@ -386,6 +389,8 @@ if [ "$app" = 1 ]; then
   app_state "$HC_TERMINAL_ID" "$LANE_COORDINATOR" "$LANE_MODE" "$state" "lane_note=$n"
   if [ "$cmd" = "done" ]; then
     msg="[lane $name] done: $n. Read its report: $report"
+  elif [ "$cmd" = milestone ]; then
+    msg="[lane $name] milestone: $n. Read its report: $report"
   else
     msg="[lane $name] escalation: $n. Read the full question: $report; answer with: $here/lane.sh reply $name \"<answer>\""
   fi
@@ -404,7 +409,7 @@ if [ "$app" = 1 ]; then
   # Coordinator refused (blocked) and keeps the new labels: queue the notice for a detached deliverer.
   umask 077
   mkdir -p "$statedir"
-  if [ "$cmd" = escalate ]; then kind=escalation; else kind="done"; fi
+  case $cmd in escalate) kind=escalation ;; milestone) kind=milestone ;; *) kind="done" ;; esac
   msg_q=$(printf '%s' "$msg" | tr '\t\n\r' '   ')
   key=${LANE_COORDINATOR//[!A-Za-z0-9_-]/_}
   printf '%s\t%s\t%s\t%s\n' "$kind" "$HC_TERMINAL_ID" "$report" "$msg_q" >>"$statedir/app-queue-$key.txt"
@@ -419,7 +424,7 @@ fi
 # A Herdr restart drops the lane's LANE_* exports but keeps HERDR_PANE_ID and the agent_session. Read the tokens
 # from this pane, or restore them from the record spawn.sh left, before the usual "is not set" checks. A lane with
 # both exports set never calls herdr here.
-if [ "$cmd" = "done" ] || [ "$cmd" = escalate ] || [ "$cmd" = working ]; then
+if [ "$cmd" = "done" ] || [ "$cmd" = escalate ] || [ "$cmd" = milestone ] || [ "$cmd" = working ]; then
   fallback=0
   if { [ -z "${LANE_COORDINATOR:-}" ] || [ -z "${LANE_MODE:-}" ]; } && [ -n "${HERDR_PANE_ID:-}" ]; then
     fallback=1
@@ -472,5 +477,6 @@ case $cmd in
   working) set_state "$HERDR_PANE_ID" "$LANE_COORDINATOR" "$LANE_MODE" working ;;
   "done") set_state "$HERDR_PANE_ID" "$LANE_COORDINATOR" "$LANE_MODE" "done" --token "lane_note=$(note "$2")" ;;
   escalate) set_state "$HERDR_PANE_ID" "$LANE_COORDINATOR" "$LANE_MODE" escalated --token "lane_note=$(note "$2")" ;;
+  milestone) set_state "$HERDR_PANE_ID" "$LANE_COORDINATOR" "$LANE_MODE" working --token "lane_note=$(note "$2")" ;;
 esac
 if [ "$cmd" != working ]; then printf 'lane.sh: stored the report at %s\n' "$report"; fi
