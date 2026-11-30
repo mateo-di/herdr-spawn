@@ -135,7 +135,7 @@ elif [ -n "$tabpath" ]; then
   tabdir=$(absolute_dir -- "$tabpath") || die "could not resolve --tab directory: $tabpath"
   tabdir=${tabdir%.}
 fi
-[ -z "$space_option" ] || [ -n "$tabpath" ] || die "$usage"
+[ -z "$space_option" ] || [ -n "$tabpath" ] || die "--space needs --tab <dir>"
 [ -z "$goal" ] || [ -n "$lane" ] || die "--goal needs --lane or --subtask-of"
 [ -z "$lane" ] || [ -n "$goal" ] || die "a lane needs --goal \"<objective with its done criterion>\""
 [ $# -eq 3 ] || { [ $# -eq 5 ] && [ -z "$tabdir" ]; } || die "$usage"
@@ -691,6 +691,12 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     fi
     if [ -n "$space_option" ]; then
       space=$space_option
+      app=(herdr-app)
+      command -v timeout >/dev/null && app=(timeout 5 herdr-app)
+      if command -v herdr-app >/dev/null && spaces=$("${app[@]}" ls 2>/dev/null); then
+        jq -e --arg id "$space" 'any(.spaces[]?; .id == $id)' <<<"$spaces" >/dev/null 2>&1 ||
+          die "space $space not found"
+      fi
     else
       space=$(jq -er '.labels["herdr.space"] | strings | select(length > 0)' <<<"$placement") ||
         die "$label_owner has no herdr.space label; open it in Herdr first"
@@ -701,14 +707,6 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     else
       tab=$(jq -er '.labels["herdr.tab"] | strings | select(length > 0)' <<<"$placement") ||
         die "$label_owner has no herdr.tab label$no_tab_hint"
-    fi
-    if [ -n "$space_option" ]; then
-      app=(herdr-app)
-      command -v timeout >/dev/null && app=(timeout 5 herdr-app)
-      if command -v herdr-app >/dev/null && spaces=$("${app[@]}" ls 2>/dev/null); then
-        jq -e --arg id "$space_option" 'any(.spaces[]?; .id == $id)' <<<"$spaces" >/dev/null 2>&1 ||
-          die "space $space_option not found"
-      fi
     fi
     shell=${SHELL:-/bin/sh}
     prepare_launch

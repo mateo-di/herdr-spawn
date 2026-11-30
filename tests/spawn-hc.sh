@@ -339,7 +339,7 @@ printf '%s\n' 'PASS: --space works without herdr-app on PATH'
 # --space is only valid with --tab.
 : >"$TEST_ARGS"
 if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --space sp-parent claude space-notab "$tmp/prompt" 2>&1); then exit 1; fi
-[[ $out == *"usage:"* ]]
+[[ $out == *"--space needs --tab"* ]]
 [[ ! -s "$TEST_ARGS" ]]
 if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --subtask-of root --space sp-parent claude space-subtask "$tmp/prompt" 2>&1); then exit 1; fi
 [[ ! -s "$TEST_ARGS" ]]
