@@ -18,10 +18,13 @@ const base = path.basename(process.argv[1]);
 const calls = process.env.CALLS_FILE;
 const record = () => { if (calls) fs.appendFileSync(calls, base + ' ' + args.join(' ') + '\\n'); };
 const failLs = process.env.FAIL_LS === '1';
+const lsRaw = process.env.LS_RAW;
+const getMode = (process.env.GET_MODE || '').split(',').reduce((m, kv) => { const [k, v] = kv.split('='); if (k) m[k] = v; return m; }, {});
 
 if (base === 'herdr') {
   if (args[0] === 'agent' && args[1] === 'list') {
     const db = JSON.parse(fs.readFileSync(process.env.TUI_DB, 'utf8'));
+    if (process.env.TUI_RAW) { process.stdout.write(process.env.TUI_RAW); process.exit(0); }
     process.stdout.write(JSON.stringify({ result: { agents: Object.values(db) } }));
     process.exit(0);
   }
@@ -35,6 +38,7 @@ if (base === 'hc') {
   const list = Object.values(terms);
   if (args[0] === 'ls' && args[1] === '--json') {
     if (failLs) process.exit(1);
+    if (lsRaw) { process.stdout.write(lsRaw); process.exit(0); }
     process.stdout.write(JSON.stringify({ terminals: list.map(t => ({ address: t.address, parent: t.parent })) }));
     process.exit(0);
   }
@@ -42,6 +46,8 @@ if (base === 'hc') {
     const key = args[1];
     const t = list.find(x => x.address === key || x.name === key);
     if (!t) process.exit(1);
+    if (getMode[t.address] === 'fail') process.exit(1);
+    if (getMode[t.address] === 'oops') { process.stdout.write('oops'); process.exit(0); }
     process.stdout.write(JSON.stringify({ address: t.address, name: t.name, labels: t.labels || {}, status: t.status, state: t.state }));
     process.exit(0);
   }
@@ -259,4 +265,89 @@ test('board usage and missing id', async t => {
   await makeStubs(root);
   const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, HERDR_ENV: '1' };
   await assert.rejects(run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 }), /usage/);
+});
+const evil = 'a\u001b[31mb\u001b]0;x\u0007c\u009bd\u001fe\u007ff';
+// eslint-disable-next-line no-control-regex
+const bad = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
+
+test('board strips control characters and caps the report path', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-ctl-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const now = Math.floor(Date.now() / 1000);
+  const longReport = `/tmp/${'x'.repeat(200)}/${now}-1-2.md`;
+  const evilReport = `/tmp/r/${evil}/${now}-1-2.md`;
+  const tuiDb = {
+    a: { pane_id: 'pA', name: `n${evil}`, agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: evil, lane_report: evilReport, goal_startup: 'ready' } },
+    b: { pane_id: 'pB', name: 'longrep', agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'n', lane_report: longReport, goal_startup: 'ready' } },
+    c: { pane_id: 'pC', name: 'numeric', agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 5, lane_report: 7, goal_startup: 'ready' } },
+  };
+  const tuiFile = join(root, 'tui.json');
+  await writeFile(tuiFile, JSON.stringify(tuiDb));
+  const tui = await run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, timeout: 10000,
+    env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: tuiFile, HERDR_ENV: '1', HERDR_PANE_ID: 'coord' } });
+  assert.doesNotMatch(tui.stdout, bad);
+  const rows = tui.stdout.trim().split('\n').slice(1);
+  assert.equal(rows.length, 3);
+  for (const r of rows) assert.match(r, /^done\s+\S+/);
+  assert.ok(rows.some(r => /^done\s+n/.test(r) && r.includes('pA')));
+  const lr = rows.find(r => r.includes('longrep'));
+  const tail = lr.slice(lr.indexOf('/tmp/'));
+  assert.equal(tail.length, 120);
+  assert.ok(tail.endsWith('...'));
+  assert.ok(rows.some(r => r.includes('numeric')));
+
+  const appDb = { terminals: {
+    coord: { address: 'coord', parent: null, name: 'coord', labels: {}, status: { state: 'idle' }, state: 'live' },
+    t1: { address: 't1', parent: 'coord', name: `n${evil}`, labels: { lane_of: 'coord', lane_state: 'working', lane_note: evil, lane_report: evilReport }, status: { state: 'working', msg: evil }, state: 'live' },
+    t2: { address: 't2', parent: 'coord', name: 'longrep', labels: { lane_of: 'coord', lane_state: 'done', lane_note: 'n', lane_report: longReport }, status: { state: 'done' }, state: 'live' },
+    t3: { address: 't3', parent: 'coord', name: 'numeric', labels: { lane_of: 'coord', lane_state: 'done', lane_note: 5, lane_report: 7 }, status: { state: 'done' }, state: 'live' },
+    t4: { address: 't4', parent: 'coord', name: `d${evil}`, labels: { lane_of: 'coord', lane_state: 'done', lane_note: evil, lane_report: evilReport }, status: { state: 'done' }, state: 'live' },
+  } };
+  const appFile = join(root, 'app.json');
+  await writeFile(appFile, JSON.stringify(appDb));
+  const app = await run('bash', [join(scripts, 'lane.sh'), 'board', 'coord'], { cwd: root, timeout: 10000,
+    env: { ...process.env, PATH: `${root}:${process.env.PATH}`, APP_DB: appFile, HERDR_ENV: '', HC_TERMINAL_ID: 'coord' } });
+  assert.doesNotMatch(app.stdout, bad);
+  const arows = app.stdout.trim().split('\n').slice(1);
+  assert.equal(arows.length, 4);
+  assert.ok(arows.some(r => /^working\s+n/.test(r) && r.includes('t1')));
+  assert.ok(arows.some(r => /^done\s+d/.test(r) && r.includes('t4')));
+  const alr = arows.find(r => r.includes('longrep'));
+  assert.equal(alr.slice(alr.indexOf('/tmp/')).length, 120);
+  assert.ok(arows.some(r => /^done\s+numeric/.test(r)));
+});
+
+test('board app reports unreadable terminals and list failures', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-fail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const mk = (a, labels) => ({ address: a, parent: 'coord', name: a, labels: { lane_of: 'coord', lane_state: 'done', lane_note: 'n', ...labels }, status: { state: 'done' }, state: 'live' });
+  const db = { terminals: { coord: { address: 'coord', parent: null, name: 'coord', labels: {}, status: { state: 'idle' }, state: 'live' }, t1: mk('t1'), t2: mk('t2'), t3: mk('t3'), t4: mk('t4') } };
+  const dbFile = join(root, 'db.json');
+  await writeFile(dbFile, JSON.stringify(db));
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, APP_DB: dbFile, HERDR_ENV: '', HC_TERMINAL_ID: 'coord' };
+  const board = (extra) => run('bash', [join(scripts, 'lane.sh'), 'board', 'coord'], { cwd: root, timeout: 10000, env: { ...env, ...extra } });
+
+  const part = await board({ GET_MODE: 't1=fail,t2=oops' });
+  assert.match(part.stderr, /could not read 2 of 4 lane terminals/);
+  assert.match(part.stdout, /t3/);
+  assert.match(part.stdout, /t4/);
+  assert.doesNotMatch(part.stdout, /t1|t2/);
+
+  await assert.rejects(board({ GET_MODE: 't1=fail,t2=oops,t3=fail,t4=oops' }), e => {
+    assert.match(e.stderr, /could not read 4 of 4 lane terminals/);
+    assert.doesNotMatch(e.stdout + e.stderr, /no lanes for/);
+    return true;
+  });
+
+  await assert.rejects(board({ LS_RAW: '{}' }), /could not list terminals/);
+});
+
+test('board TUI fails when agent list has no agents array', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-tuifail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: join(root, 'none'), TUI_RAW: '{"error":"x"}', HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
+  await assert.rejects(run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 }), /could not list agents/);
 });

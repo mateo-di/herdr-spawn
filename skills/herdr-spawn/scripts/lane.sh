@@ -280,22 +280,41 @@ if [ "$cmd" = board ]; then
     fi
   fi
 
+  failed=0
+  total=0
   if [ "$app" = 0 ]; then
-    lanes_json=$(herdr agent list 2>/dev/null | jq -c --arg c "$coordinator" '[.result.agents[]? | select((.tokens.lane_of // null) == $c) | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end), at:.pane_id, lane_state:(.tokens.lane_state // null), lane_note:(.tokens.lane_note // null), lane_report:(.tokens.lane_report // null), goal_startup:(.tokens.goal_startup // null), agent_status:(.agent_status // "unknown")}]') || die "could not list agents"
+    lanes_json=$(herdr agent list 2>/dev/null | jq -c --arg c "$coordinator" '
+      def s: if . == null then null else tostring end;
+      if (.result.agents | type) != "array" then error("no agents array") else
+      [.result.agents[] | select(type == "object")
+        | (.tokens | if type == "object" then . else {} end) as $t
+        | select(($t.lane_of | s) == $c)
+        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
-    addresses=$(jq -r --arg c "$coordinator" '.terminals[]? | select(.parent == $c) | .address' <<<"$ls_json" 2>/dev/null)
+    addresses=$(jq -r --arg c "$coordinator" 'if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
     gets=
-    for addr in $addresses; do
+    while IFS= read -r addr; do
       [ -n "$addr" ] || continue
-      info=$(unset HC_TERMINAL_ID; hc get "$addr" --json 2>/dev/null) || continue
-      gets="$gets$info"$'\n'
-    done
-    lanes_json=$(jq -s --arg c "$coordinator" '[.[] | select(.labels.lane_of == $c) | {mode:"app", name:(if .name == null or .name == "" then .address else .name end), at:.address, lane_state:(.labels.lane_state // null), lane_note:(.labels.lane_note // null), lane_report:(.labels.lane_report // null), goal_startup:(.labels.goal_startup // null), agent_status:(.status.state // null), agent_msg:(.status.msg // null), term_state:(.state // null)}]' <<<"$gets")
+      total=$((total + 1))
+      info=$(unset HC_TERMINAL_ID; hc get "$addr" --json 2>/dev/null) || { failed=$((failed + 1)); continue; }
+      rec=$(jq -c 'if type == "object" then . else empty end' <<<"$info" 2>/dev/null) || rec=
+      [ -n "$rec" ] || { failed=$((failed + 1)); continue; }
+      gets="$gets$rec"$'\n'
+    done <<<"$addresses"
+    lanes_json=$(jq -s --arg c "$coordinator" '
+      def s: if . == null then null else tostring end;
+      [.[] | (.labels | if type == "object" then . else {} end) as $l
+        | (.status | if type == "object" then . else {} end) as $st
+        | select(($l.lane_of | s) == $c)
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s)}]' <<<"$gets")
   fi
+  unread="lane.sh: could not read $failed of $total lane terminals"
 
   if [ "$(jq 'length' <<<"$lanes_json")" -eq 0 ]; then
+    [ "$failed" = 0 ] || [ "$failed" -lt "$total" ] || die "could not read $failed of $total lane terminals"
     echo "no lanes for $coordinator"
+    [ "$failed" = 0 ] || echo "$unread" >&2
     exit 0
   fi
 
@@ -303,10 +322,11 @@ if [ "$cmd" = board ]; then
   # shellcheck disable=SC2059
   printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
   jq -r '
+    def clean: gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}]"; " ");
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
-      (($r // "") | split("/") | last | rtrimstr(".md")) as $base
-      | ($base | split("-")[0]) as $e
+      (($r // "") | split("/") | (last // "") | rtrimstr(".md")) as $base
+      | ($base | split("-")[0] // "") as $e
       | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end);
     map(
       (epoch_of(.lane_report)) as $epoch
@@ -331,11 +351,11 @@ if [ "$cmd" = board ]; then
              end
          end) as $age
       | (if (.mode == "app") and ($status | IN("stopped","working","needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $rawnote
-      | (($rawnote // "") | gsub("[\\t\\n\\r]"; " ")) as $n1
+      | (($rawnote // "") | clean) as $n1
       | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
-      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status == "done" or $status == "needs-coordinator") then ($n2 + "  " + .lane_report) else $n2 end) as $note
-      | (.name | gsub("[\\t\\n\\r]"; " ")) as $name
-      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: .at, age: $age, note: $note}
+      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status == "done" or $status == "needs-coordinator") then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
+      | (.name | clean) as $name
+      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at | clean), age: $age, note: $note}
     )
     | sort_by([.rank, .sortepoch])
     | .[]
@@ -345,6 +365,7 @@ if [ "$cmd" = board ]; then
     # shellcheck disable=SC2059
     printf "$fmt" "$status" "$name" "$at" "$age" "$note"
   done
+  [ "$failed" = 0 ] || echo "$unread" >&2
   exit 0
 fi
 
