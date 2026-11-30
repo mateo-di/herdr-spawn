@@ -322,7 +322,7 @@ if [ "$cmd" = board ]; then
   # shellcheck disable=SC2059
   printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
   jq -r '
-    def clean: gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; " ");
+    def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ");
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
       (($r // "") | split("/") | (last // "") | rtrimstr(".md")) as $base

@@ -368,13 +368,13 @@ test('board treats empty listings as failures and survives nameless lanes', asyn
 
   const dbFile = join(root, 'tui.json');
   await writeFile(dbFile, JSON.stringify({
-    a: { pane_id: 'pA', name: 'normal', agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'x\u202ey\u200bz', goal_startup: 'ready' } },
+    a: { pane_id: 'pA', name: 'normal', agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'x\u202ey\u200bz\u00adw\u{e0041}v', goal_startup: 'ready' } },
     b: { agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'nameless', goal_startup: 'ready' } },
   }));
   const r = await board({ ...tuiEnv, TUI_DB: dbFile });
   assert.equal(r.stdout.trim().split('\n').length, 3);
   assert.match(r.stdout, /normal/);
   assert.match(r.stdout, /nameless/);
-  assert.doesNotMatch(r.stdout, /[\u202e\u200b]/);
-  assert.match(r.stdout, /x y z/);
+  assert.doesNotMatch(r.stdout, /[\u202e\u200b\u00ad\u{e0041}]/u);
+  assert.match(r.stdout, /x y z w v/);
 });
