@@ -673,9 +673,9 @@ wait_for_hc_agent() {
 # The Herdr app (herdr-core, `hc`) sets HC_TERMINAL_ID instead of HERDR_ENV. The child launches through hc run
 # as the caller's child, so the agents list nests it under the caller: a pane of the caller's tab, or with --tab
 # a tab of its space, or of the --space one. Only hc run records a parent, so a split (an explicit
-# <pane-id> <right|down> without --lane) is the one spawn the list shows on its own. The launch line runs in an interactive instance of the
-# user's shell (wrappers, aliases and functions apply), replaced by a plain shell once the agent exits. An hc run
-# child doesn't take the person's focus; a split does.
+# <pane-id> <right|down> without --lane) is the one spawn the list shows on its own. The launch line runs in an
+# interactive instance of the user's shell (wrappers, aliases and functions apply), replaced by a plain shell once
+# the agent exits. An hc run child doesn't take the person's focus; a split does.
 if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
   command -v hc >/dev/null || die "hc (herdr-core) is required"
   if [ $# -eq 3 ]; then
