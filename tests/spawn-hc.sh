@@ -45,9 +45,10 @@ opencode() { TEST_VIA=wrapper command opencode --auto "$@"; }
 alias omp='TEST_VIA=alias omp'
 # As where an interactive shell aliases find to a tool that takes other options.
 alias find=false
-if [[ ${TEST_CODEX_WRAPPER:-0} == 1 ]]; then
-  codex() { TEST_VIA=wrapper command codex "$@"; }
-fi
+case ${TEST_CODEX_WRAPPER:-} in
+  function) codex() { TEST_VIA=wrapper command codex "$@"; } ;;
+  alias) alias codex='TEST_VIA=alias codex' ;;
+esac
 SH
 ln -s rc "$tmp/.zshrc"
 cat >"$tmp/bin/test-agent" <<'SH'
@@ -769,16 +770,19 @@ check_codex() {
 }
 # shellcheck disable=SC2016 # jq variables.
 check_codex_fallback() {
-  local code
+  local code wrapper
   for code in 1 127; do
     TEST_NODE_EXIT=$code run_spawn --task mechanical codex cx-fallback "$prompt"
     calls 'length == 2 and .[1].app == "codex" and .[1].argv == ["--no-daemon", "--model", "gpt-6-luna", $brief]'
     grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
     grep -Fq 'codex-lane: test failure' "$TEST_PANE"
   done
-  TEST_CODEX_WRAPPER=1 run_spawn codex cx-wrapper "$prompt"
-  calls 'map([.app, .via, .argv]) == [["codex", "wrapper", [$brief]]]'
-  grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
+  # A function or alias runs as written, without --no-daemon: it may pass the flag itself.
+  for wrapper in function:wrapper alias:alias; do
+    TEST_CODEX_WRAPPER=${wrapper%:*} run_spawn codex cx-wrapper "$prompt"
+    calls --arg via "${wrapper#*:}" 'map([.app, .via, .argv]) == [["codex", $via, [$brief]]]'
+    grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
+  done
 }
 run_path() { # <app|tui> <agent> <name>
   case $1 in
@@ -795,7 +799,7 @@ check_codex_app() {
       TEST_NODE_EXIT=$code TEST_APP=test-agent TEST_APP_LATE=$late run_path "$path" codex cx-late
       [[ $(wc -l <"$TEST_STATUS") -eq 2 ]]
     done
-    TEST_CODEX_WRAPPER=1 TEST_APP=wrapped run_path "$path" codex cx-wrapped
+    TEST_CODEX_WRAPPER=function TEST_APP=wrapped run_path "$path" codex cx-wrapped
     [[ $(wc -l <"$TEST_STATUS") -eq 1 ]]
     calls 'map(.via) == ["wrapper"]'
   done
