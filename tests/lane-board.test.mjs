@@ -351,3 +351,30 @@ test('board TUI fails when agent list has no agents array', async t => {
   const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: join(root, 'none'), TUI_RAW: '{"error":"x"}', HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
   await assert.rejects(run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 }), /could not list agents/);
 });
+
+test('board treats empty listings as failures and survives nameless lanes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-empty-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const base = { ...process.env, PATH: `${root}:${process.env.PATH}` };
+  const tuiEnv = { ...base, TUI_DB: join(root, 'none'), HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
+  const appFile = join(root, 'app.json');
+  await writeFile(appFile, JSON.stringify({ terminals: { coord: { address: 'coord', parent: null, name: 'coord', labels: {}, status: { state: 'idle' }, state: 'live' } } }));
+  const appEnv = { ...base, APP_DB: appFile, HERDR_ENV: '', HC_TERMINAL_ID: 'coord' };
+  const board = (env, ...a) => run('bash', [join(scripts, 'lane.sh'), 'board', ...a], { cwd: root, env, timeout: 10000 });
+
+  await assert.rejects(board({ ...tuiEnv, TUI_RAW: ' \n' }), /could not list agents/);
+  await assert.rejects(board({ ...appEnv, LS_RAW: ' \n' }, 'coord'), /could not list terminals/);
+
+  const dbFile = join(root, 'tui.json');
+  await writeFile(dbFile, JSON.stringify({
+    a: { pane_id: 'pA', name: 'normal', agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'x\u202ey\u200bz', goal_startup: 'ready' } },
+    b: { agent_status: 'idle', tokens: { lane_of: 'coord', lane_state: 'done', lane_note: 'nameless', goal_startup: 'ready' } },
+  }));
+  const r = await board({ ...tuiEnv, TUI_DB: dbFile });
+  assert.equal(r.stdout.trim().split('\n').length, 3);
+  assert.match(r.stdout, /normal/);
+  assert.match(r.stdout, /nameless/);
+  assert.doesNotMatch(r.stdout, /[\u202e\u200b]/);
+  assert.match(r.stdout, /x y z/);
+});

@@ -283,16 +283,16 @@ if [ "$cmd" = board ]; then
   failed=0
   total=0
   if [ "$app" = 0 ]; then
-    lanes_json=$(herdr agent list 2>/dev/null | jq -c --arg c "$coordinator" '
+    lanes_json=$(herdr agent list 2>/dev/null | jq -nc --arg c "$coordinator" '
       def s: if . == null then null else tostring end;
-      if (.result.agents | type) != "array" then error("no agents array") else
+      input | if (.result.agents | type) != "array" then error("no agents array") else
       [.result.agents[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
         | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
-    addresses=$(jq -r --arg c "$coordinator" 'if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
+    addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
     gets=
     while IFS= read -r addr; do
       [ -n "$addr" ] || continue
@@ -322,7 +322,7 @@ if [ "$cmd" = board ]; then
   # shellcheck disable=SC2059
   printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
   jq -r '
-    def clean: gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}]"; " ");
+    def clean: gsub("[\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{200b}-\\x{200f}\\x{2028}-\\x{202e}\\x{2066}-\\x{2069}\\x{feff}]"; " ");
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
       (($r // "") | split("/") | (last // "") | rtrimstr(".md")) as $base
@@ -354,8 +354,8 @@ if [ "$cmd" = board ]; then
       | (($rawnote // "") | clean) as $n1
       | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
       | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status == "done" or $status == "needs-coordinator") then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
-      | (.name | clean) as $name
-      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at | clean), age: $age, note: $note}
+      | (.name // "" | clean) as $name
+      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at // "" | clean), age: $age, note: $note}
     )
     | sort_by([.rank, .sortepoch])
     | .[]
