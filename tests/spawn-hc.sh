@@ -777,7 +777,7 @@ check_codex_fallback() {
     grep -Fq 'codex-lane: test failure' "$TEST_PANE"
   done
   TEST_CODEX_WRAPPER=1 run_spawn codex cx-wrapper "$prompt"
-  calls 'map([.app, .via, .argv]) == [["codex", "wrapper", ["--no-daemon", $brief]]]'
+  calls 'map([.app, .via, .argv]) == [["codex", "wrapper", [$brief]]]'
   grep -Fxq 'spawn.sh: could not name the Codex session; starting without a name' "$TEST_PANE"
 }
 run_path() { # <app|tui> <agent> <name>
