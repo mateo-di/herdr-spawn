@@ -5,7 +5,9 @@
 # pane. Lanes declare their own state in a lane_state token (working, done, escalated) through lane.sh. done and
 # escalate hand lane.sh a report file, whose copy lane.sh stores; a new lane_report (the copy's path, or a plain stamp
 # from an older lane.sh) on a lane that is done or escalated is a declaration, announced with the lane's lane_note (a
-# lane first seen with one counts as new). The watcher also covers what a lane cannot say for itself:
+# lane first seen with one counts as new). A stored path on a lane that is still working is a milestone: the same
+# notice without a stop, and a plain stamp (working, reply, restore) stays silent. The watcher also covers what a
+# lane cannot say for itself:
 #   stopped   a lane whose state is still working has had an idle or done agent for ${HERDR_SPAWN_STOP_GRACE:-60}
 #             seconds: it went quiet without reporting. The grace absorbs a stop hook, goal judge or plugin that
 #             re-prompts the lane at the end of a turn; once per idle stretch, and a lane first seen idle counts.
@@ -96,6 +98,8 @@ events() {
               else
                 row("escalation"; "[lane \(.name)] escalation: \($note). Read the full question: \(copy("herdr agent read \(.name) --source recent-unwrapped --lines 80")); answer with: \($lanesh) reply \(.name) \"<answer>\"")
               end
+          elif .report != null and .report != $p[.pane_id].report and .state == "working" and (.report | startswith("/")) then
+            row("milestone"; "[lane \(.name)] milestone: \(.note // "" | gsub("[\r\n]+"; " ")). Read its report: \(.report)")
           else empty end),
          (if .agent_status == "blocked" and $p[.pane_id].agent_status != "blocked" then
             row("blocked"; "[lane \(.name)] blocked on an approval or question \(where). Inspect: herdr agent read \(.name) --source recent-unwrapped --lines 60; ask the user before answering it.")
@@ -114,12 +118,14 @@ events() {
 
 # Queue lines are "<kind> <pane> <report> <text>", tab-separated. Prints the texts still worth sending, joined,
 # judged against the current snapshot: an escalation is stale once its lane is no longer escalated under that
-# report, a stopped or stalled lane once it is working again, a lost lane once its pane is back in the snapshot.
+# report, a milestone once the lane is gone or has declared again since (the later notice supersedes it), a stopped
+# or stalled lane once it is working again, a lost lane once its pane is back in the snapshot.
 fresh_text() {
   jq -nrR --argjson cur "$prev" '
     [inputs | split("\t") as $f
      | ($cur | map(select(.pane_id == $f[1]))[0]) as $l
      | select(if $f[0] == "escalation" then $l != null and $l.state == "escalated" and $l.report == $f[2]
+              elif $f[0] == "milestone" then $l != null and $l.report == $f[2]
               elif $f[0] == "stopped" then $l != null and $l.state == "working" and ($l.agent_status | IN("idle", "done"))
               elif $f[0] == "stalled" then $l != null and $l.state == "working"
               elif $f[0] == "lost" then $l == null

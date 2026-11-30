@@ -454,6 +454,8 @@ naming_limit='timeout -k 5 20'
 command -v timeout >/dev/null || naming_limit="perl -e 'alarm shift; exec @ARGV' 20"
 
 claude_colors=(red blue green yellow purple orange pink cyan)
+# The coordinator's requested color; lanes never take it.
+coordinator_fixed_color=orange
 
 known_color() { # <value>
   local color
@@ -496,7 +498,7 @@ write_identity() { # <session-id> <file>
   repo=$(printf '%s' "${repo##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
   repo=${repo#"${repo%%[!.-]*}"}
   color=$(coordinator_color)
-  known_color "$color" || color=${claude_colors[RANDOM % ${#claude_colors[@]}]}
+  known_color "$color" || color=$coordinator_fixed_color
   (
     umask 077
     mkdir -p "${2%/*}" || exit
@@ -551,7 +553,7 @@ color_claude() {
   current=$(coordinator_color)
   [ -n "$current" ] || current=$(requested_color)
   for choice in "${claude_colors[@]}"; do
-    [ "$choice" = "$current" ] || choices+=("$choice")
+    [ "$choice" = "$current" ] || [ "$choice" = "$coordinator_fixed_color" ] || choices+=("$choice")
   done
   color=${choices[RANDOM % ${#choices[@]}]}
   command=$(expand "claude \"\${herdr_spawn_a[@]}\" ${template#claude }") || die "could not prepare the $key launch"

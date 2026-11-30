@@ -321,3 +321,52 @@ test('a failing send keeps the notice queued and logs the refusal', async t => {
   assert.ok(existsSync(queuePath), 'the failing send did not keep the line queued');
   assert.ok(!existsSync(join(root, 'sends.log')), 'no send was accepted');
 });
+
+test('an app milestone is sent and the lane stays working', async t => {
+  const { root, hcPath, reportFile, statusDir, env } = await setup(t);
+  await writeFile(join(statusDir, 'coord'), 'idle');
+
+  const res = spawnSync('bash', [laneScript, 'milestone', 'half done', reportFile], { env, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const labels = JSON.parse(spawnSync(hcPath, ['get', 'lane', '--json'], { env, encoding: 'utf8' }).stdout).labels;
+  assert.equal(labels.lane_state, 'working');
+  assert.equal(labels.lane_note, 'half done');
+  assert.match(res.stdout, new RegExp(`stored the report at ${labels.lane_report}`));
+  const sends = readFileSync(join(root, 'sends.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].text, `[lane lane] milestone: half done. Read its report: ${labels.lane_report}`);
+});
+
+test('an app milestone is queued while the coordinator is blocked, then delivered', async t => {
+  const { root, hcPath, stateRoot, reportFile, statusDir, env } = await setup(t);
+  await writeFile(join(statusDir, 'coord'), 'blocked');
+
+  const res = spawnSync('bash', [laneScript, 'milestone', 'half done', reportFile], { env, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const labels = JSON.parse(spawnSync(hcPath, ['get', 'lane', '--json'], { env, encoding: 'utf8' }).stdout).labels;
+  assert.equal(labels.lane_state, 'working');
+  const queued = readFileSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt'), 'utf8').trim().split('\t');
+  assert.deepEqual(queued.slice(0, 3), ['milestone', 'lane', labels.lane_report]);
+
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  const sendsPath = join(root, 'sends.log');
+  for (let i = 0; i < 100 && !existsSync(sendsPath); i++) await delay(100);
+  const sends = readFileSync(sendsPath, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /\[lane lane\] milestone: half done\. Read its report: /);
+});
+
+test('a queued app milestone is dropped once the lane declared again', async t => {
+  const { root, hcPath, stateRoot, reportFile, statusDir, env } = await setup(t);
+  await writeFile(join(statusDir, 'coord'), 'blocked');
+
+  const res = spawnSync('bash', [laneScript, 'milestone', 'half done', reportFile], { env, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  spawnSync(hcPath, ['label', 'lane', 'lane_state=done', 'lane_report=/tmp/reports/later.md'], { env, encoding: 'utf8' });
+  await writeFile(join(statusDir, 'coord'), 'idle');
+
+  const queuePath = join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt');
+  for (let i = 0; i < 100 && existsSync(queuePath); i++) await delay(100);
+  assert.ok(!existsSync(queuePath), 'queue file not removed');
+  assert.ok(!existsSync(join(root, 'sends.log')), 'a superseded milestone was sent');
+});
