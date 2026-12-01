@@ -19,9 +19,9 @@ Open every pane and tab through `spawn.sh`, which picks the surface and your spa
 
 ## Agents
 
-`scripts/spawn.sh` knows `claude`, `codex`, `opencode` and `omp`. Default agent: the one the user names, otherwise your own kind. It types the launch line into the pane's interactive shell, so wrappers, aliases and shell functions apply; `herdr agent start` runs the bare executable and bypasses them. Built-in launches also give the child `<name>` as its native session name, and Claude children a prompt-bar color; if that fails the child starts anyway with a warning in its pane (README).
+`scripts/spawn.sh` knows `claude`, `codex`, `opencode` and `omp`. Default agent: the one the user names, otherwise your own kind. It types the launch line into the pane's interactive shell, so wrappers, aliases and shell functions apply; `herdr agent start` runs the bare executable and bypasses them. Built-in launches also give the child a native session name (`<name>`; for a lane or subtask `lane-<name>`, never doubled, while its Herdr name stays `<name>`), and Claude children a prompt-bar color; if that fails the child starts anyway with a warning in its pane (README).
 
-Launch templates live in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn/agents.conf` (override the path with `HERDR_SPAWN_CONFIG`). One entry per line, `<agent> <template>`, `#` for comments; `{name}` is the child name and `{prompt}` the prompt file. An entry overrides a default or adds an agent; lanes use the key `lane:<agent>`. Besides `{name}` and `{prompt}`, templates take `{promptfile}` (its absolute path), `{goal}`, `{slashgoal}` (`/goal <goal> (brief: <promptfile>)`), `{adapters}` (the repo's `adapters/` directory) and `{occonfig}` (an OpenCode config file that loads the lane plugin, written only when the template uses it); each is shell-quoted. Example:
+Launch templates live in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn/agents.conf` (override the path with `HERDR_SPAWN_CONFIG`). One entry per line, `<agent> <template>`, `#` for comments; `{name}` is the child name (in `lane:` entries, the lane's session name) and `{prompt}` the prompt file. An entry overrides a default or adds an agent; lanes use the key `lane:<agent>`. Besides `{name}` and `{prompt}`, templates take `{promptfile}` (its absolute path), `{goal}`, `{slashgoal}` (`/goal <goal> (brief: <promptfile>)`), `{adapters}` (the repo's `adapters/` directory) and `{occonfig}` (an OpenCode config file that loads the lane plugin, written only when the template uses it); each is shell-quoted. Example:
 
 ```
 claude  my-claude-wrapper -n {name} {prompt}
@@ -112,7 +112,7 @@ For ordinary launches without `--tab`, the TUI keeps the caller's tab in an even
 ## Steps
 
 1. Check where you are (above). Pick the agent and a child name (example `review-pr-123`). In the herdr TUI, `spawn.sh` rejects a name taken by a live Herdr agent.
-2. Claude caller with a `claude` child: call `ListAgents`, read the first line `This session is <parent-name> [...]`, and check the child name is absent from the rows (messaging names are a separate namespace).
+2. Claude caller with a `claude` child: call `ListAgents`, read the first line `This session is <parent-name> [...]`, and check the child's session name (`<name>`, for a lane `lane-<name>` as under Agents) is absent from the rows (messaging names are a separate namespace).
 3. Write the prompt file with your file-writing tool: the harness scratchpad if it has one, else `/tmp/herdr-spawn/<name>.md`. Content is a preamble plus the task (the handoff doc pointer for a handover, plus the lanes doc for parallel children).
 
    Messaging preamble (Claude caller, `claude` child):
@@ -143,7 +143,7 @@ For ordinary launches without `--tab`, the TUI keeps the caller's tab in an even
 ## Coordinating
 
 Claude caller with a `claude` child:
-- Send work and follow-ups with `SendMessage` to `<child-name>`; use `notify_when_idle: true` to hear when it finishes. Replies arrive as `<cross-session-message from-name="<child-name>">`.
+- Send work and follow-ups with `SendMessage` to `<child-session>`, the child's session name (`<name>`, for a lane `lane-<name>` as under Agents); use `notify_when_idle: true` to hear when it finishes. Replies arrive as `<cross-session-message from-name="<child-session>">`.
 - A child in a different permission mode holds your messages for the user's approval in its pane; a `[Cross-session delivery notice]` says so.
 
 Every other pair, and Claude pairs when preferred: the `herdr` skill (`herdr agent prompt`, `wait`, `read`); in the Herdr app, `hc send`, `hc wait` and `hc read` with the printed terminal. `hc send` pastes its text as a prompt, so it can't run a child's slash commands.

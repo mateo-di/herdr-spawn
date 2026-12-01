@@ -69,7 +69,7 @@ Ask in natural language:
 
 ## Session names and colors
 
-Besides the Herdr name, a child gets `<name>` as its harness's own session name, for ordinary launches and lanes. A failure to name or color never fails the spawn: when herdr-spawn detects it, it warns, and the child starts with its plain launch (a built-in Codex lane continues unnamed instead). The warning is one line; other messages can appear beside it, such as those of the Codex helper and app-server.
+Besides the Herdr name, a child gets its harness's own session name: `<name>` for an ordinary launch, and `lane-<name>` for a lane or subtask (a name that already starts with `lane-` stays as it is). The Herdr name stays `<name>`, so `lane.sh reply`, `lane.sh board` and `--subtask-of` take it without the added prefix. A failure to name or color never fails the spawn: when herdr-spawn detects it, it warns, and the child starts with its plain launch (a built-in Codex lane continues unnamed instead). The warning is one line; other messages can appear beside it, such as those of the Codex helper and app-server.
 
 | Agent | How it is named | If that fails |
 |---|---|---|
@@ -212,7 +212,7 @@ For root lanes and subtasks, the `lane:<agent>` template is used instead:
 | `lane:opencode` | `export OPENCODE_CONFIG={occonfig}; opencode --standalone --prompt {prompt}`, with `--session <id>` of the titled session |
 | `lane:omp` | `HERDR_SPAWN_SESSION_NAME={name} omp --no-title -e {adapters}/omp/herdr-spawn.ts --goal {goal} --append-system-prompt {promptfile} -e {adapters}/omp/herdr-lanes.ts` |
 
-Override a default or add an agent in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn/agents.conf` (or the file named by `HERDR_SPAWN_CONFIG`). One entry per line, `<agent> <template>`; blank lines and full-line `#` comments are ignored. `{name}` becomes the child's name and `{prompt}` becomes `"$(cat <prompt-file>)"`. Lane entries use the key `lane:<agent>` and also take `{promptfile}` (its absolute path), `{goal}`, `{slashgoal}` (`/goal <goal> (brief: <promptfile>)`), `{adapters}` (the repo's `adapters/` directory) and `{occonfig}` (an OpenCode config file that loads the lane plugin, written only when the template uses it); each is shell-quoted.
+Override a default or add an agent in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn/agents.conf` (or the file named by `HERDR_SPAWN_CONFIG`). One entry per line, `<agent> <template>`; blank lines and full-line `#` comments are ignored. `{name}` becomes the child's name (in a `lane:` entry its session name, `lane-<name>` as [above](#session-names-and-colors), so use it only to name the session) and `{prompt}` becomes `"$(cat <prompt-file>)"`. Lane entries use the key `lane:<agent>` and also take `{promptfile}` (its absolute path), `{goal}`, `{slashgoal}` (`/goal <goal> (brief: <promptfile>)`), `{adapters}` (the repo's `adapters/` directory) and `{occonfig}` (an OpenCode config file that loads the lane plugin, written only when the template uses it); each is shell-quoted.
 
 ```
 # a wrapper script
