@@ -21,7 +21,8 @@
 # the caller's brief), and the lane launches from a `lane:<agent>` template that holds the harness to the goal.
 # A Claude Code caller of a lane also gets a request in the state dir (identity/<session-id>.json) for the name and
 # color that the plugin's mod gives its session, and a stderr line while that is not done.
-# Built-in claude, codex, opencode and omp children also get <name> as their native session name, and a template
+# Built-in claude, codex, opencode and omp children also get <name> as their native session name (a lane gets
+# lane-<name>, or <name> where it already starts with lane-; the Herdr name stays <name>), and a template
 # starting with `claude ` that selects no session itself gets a prompt-bar color. What needs a step before the TUI
 # runs it in the child shell and falls back to the plain launch with a warning; the child then marks a private
 # startup directory as the TUI starts, so the step's own agent process is not taken for the child.
@@ -33,9 +34,9 @@
 # Launch templates come from built-in defaults, overridden or extended by the config file
 # ${HERDR_SPAWN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-spawn/agents.conf}: one "<agent> <template>" per
 # line; blank lines and full-line # comments are ignored. With --lane the key is `lane:<agent>`. Placeholders,
-# each shell-quoted: {name}, {prompt} (reads the prompt file), {promptfile}, {goal}, {slashgoal} (a /goal line
-# pointing at the prompt file), {adapters} (the repo's adapters dir), {occonfig} (an OpenCode config file that
-# can load the lane plugin and set a model), {model}, {modelarg} (optional --model pair).
+# each shell-quoted: {name} (the session name above), {prompt} (reads the prompt file), {promptfile}, {goal},
+# {slashgoal} (a /goal line pointing at the prompt file), {adapters} (the repo's adapters dir), {occonfig} (an
+# OpenCode config file that can load the lane plugin and set a model), {model}, {modelarg} (optional --model pair).
 set -euo pipefail
 # bash 5.2 expands "&" in a ${var//pat/repl} replacement to the match; this script replaces text only where a path is inserted.
 shopt -u patsub_replacement 2>/dev/null || true
@@ -173,9 +174,12 @@ if [ -r "$installed" ]; then
       "this session loaded a skill copy other than the installed one, so ask the user to start a new session to use ${recorded%% *}" >&2
   fi
 fi
+# The harness's own session name; Herdr knows the child by $name.
+session_name=$name
 if [ -n "$lane" ]; then
   callerprompt=$promptfile
   key=lane:$agent
+  session_name=lane-${name#lane-}
 else
   key=$agent
 fi
@@ -296,7 +300,7 @@ expand() {
     out+=${rest%%"{"*}
     rest=${rest#*"{"}
     case $rest in
-      "name}"*) out+=$name; rest=${rest#"name}"} ;;
+      "name}"*) out+=$session_name; rest=${rest#"name}"} ;;
       "prompt}"*) out+="\"\$(cat $(printf %q "$promptfile"))\""; rest=${rest#"prompt}"} ;;
       "promptfile}"*) out+=$(printf %q "$promptfile"); rest=${rest#"promptfile}"} ;;
       "goal}"*) out+=$(printf %q "$goal"); rest=${rest#"goal}"} ;;
@@ -554,7 +558,7 @@ color_claude() {
   color=${choices[RANDOM % ${#choices[@]}]}
   command=$(expand "claude \"\${herdr_spawn_a[@]}\" ${template#claude }") || die "could not prepare the $key launch"
   # The user settings only: this call must not load the settings of a repository nobody has trusted yet.
-  call="$naming_limit claude -p --safe-mode --setting-sources user -n $name --session-id $uuid '/color $color'"
+  call="$naming_limit claude -p --safe-mode --setting-sources user -n $session_name --session-id $uuid '/color $color'"
   # A function or alias cannot be time-limited, so a wrapped `claude` starts without a color.
   condition="[[ \$(command -v claude) = /* ]] && $call </dev/null >\"\$herdr_spawn_o\" 2>/dev/null"
   condition+=" && [ \"\$(<\"\$herdr_spawn_o\")\" = 'Session color set to: $color' ]"
@@ -594,7 +598,7 @@ name_opencode() {
   prefix=$(expand "$prefix") || die "could not prepare the $key launch"
   plain=$(expand "opencode$standalone $args") || die "could not prepare the $key launch"
   command=$(expand "opencode$standalone \"\${herdr_spawn_a[@]}\" $args") || die "could not prepare the $key launch"
-  match="--arg title $name --arg directory \"\$herdr_spawn_dir\""
+  match="--arg title $session_name --arg directory \"\$herdr_spawn_dir\""
   # shellcheck disable=SC2016 # jq variables, not shell variables.
   filter='select(length == 1) | .[0].data | select(.title == $title and .location.directory == $directory)'
   # shellcheck disable=SC2016
@@ -631,7 +635,7 @@ prepare_launch() {
     local result
     create_startup_dir || die "could not create Codex startup directory"
     startup_kind='Codex native goal startup' want_app=codex
-    launch=$(printf 'node %q %q %q %q %q' "$scriptdir/codex-lane.mjs" "$startup_dir" "$promptfile" "$goal" "$name")
+    launch=$(printf 'node %q %q %q %q %q' "$scriptdir/codex-lane.mjs" "$startup_dir" "$promptfile" "$goal" "$session_name")
     if [ -n "$model" ]; then launch+=" $(printf %q "$model")"; fi
     result=$(printf %q "$startup_dir/result")
     launch+=" || { if [ -d $(printf %q "$startup_dir") ] && [ ! -s $result ]; then printf '%s\n' 'error Codex lane helper failed (Node.js 18+ is required in the child shell)' > $result; fi; }"
