@@ -675,37 +675,23 @@ wait_for_hc_agent() {
           'select(.status.app and ($want == "" or (.status.app | ascii_downcase) == $want)) | "\(.status.app) \(.status.state)"' \
           <<<"$term_json" 2>/dev/null) || status=
         if [ -n "$status" ] && startup_ready "terminal $term" "$inspect"; then break; fi
-        # OpenCode does not emit OSC 7501 status reports to hc, so fall back to terminal state once startup is marked.
-        if [ "$agent" = opencode ] && [ -z "$want_app" ]; then
+        # OpenCode does not emit OSC 7501 status reports to hc, so check terminal liveness once startup is marked.
+        if [ "$agent" = opencode ] && [ -z "$want_app" ] && [ -n "$startup_dir" ]; then
           # shellcheck disable=SC2016 # jq variables, not shell variables.
           oc_state=$(jq -r '
             ((.argv | type) == "array" and (.argv | length) > 1
-              and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
-              and .foreground.argv == [.argv[0]]) as $plain_shell
-            | if (.state != null and .state != "live") or $plain_shell then "exited"
-              elif (.state == "live") and (.title | type) == "string"
-                and (.title == "OpenCode" or (.title | startswith("OC | "))) then "title"
-              elif (.state == "live") and (.foreground | type) == "object"
-                and (((.foreground.name // "") == "opencode")
-                  or ((.foreground.argv | type) == "array" and (.argv | type) == "array"
-                      and (.argv | length) > 1 and .foreground.argv == .argv)) then "running"
+              and (.foreground | type) == "object" and (.foreground.argv | type) == "array") as $has_fg
+            | if (.state != null and .state != "live") or ($has_fg and .foreground.argv == [.argv[0]]) then "exited"
+              elif .state == "live" and $has_fg then "running"
               else "" end
           ' <<<"$term_json" 2>/dev/null) || oc_state=
           case $oc_state in
             exited) exited=1; break ;;
-            title)
-              if startup_ready "terminal $term" "$inspect"; then
+            running)
+              ready_polls=$((ready_polls + 1))
+              if [ "$ready_polls" -ge 6 ] && startup_ready "terminal $term" "$inspect"; then
                 status="opencode unknown"
                 break
-              fi
-              ;;
-            running)
-              if [ -n "$startup_dir" ]; then
-                ready_polls=$((ready_polls + 1))
-                if [ "$ready_polls" -ge 6 ] && startup_ready "terminal $term" "$inspect"; then
-                  status="opencode unknown"
-                  break
-                fi
               fi
               ;;
           esac

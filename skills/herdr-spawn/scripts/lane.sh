@@ -169,13 +169,12 @@ note() {
   printf '%s' "$t"
 }
 
-# Verifies from Claude Code's own transcript that /goal took for this lane's objective and brief.
+# Verifies from Claude Code's own transcript that /goal took for this lane's brief.
 claude_goal_verified() { # <manifest> <goal-id> <info-json>
-  local manifest=$1 ref=$2 info=$3 projects_dir brief session_id workdir claude_cwd pdir f prev dup
+  local manifest=$1 ref=$2 info=$3 projects_dir session_id workdir claude_cwd pdir f prev dup
   local -a candidates=() seen=()
   projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
   [ -d "$projects_dir" ] || return 1
-  brief=${manifest%/*}/brief.md
   if [ "$app" = 1 ]; then
     session_id=$(jq -r '.labels["claude.session"] // empty' <<<"$info" 2>/dev/null) || session_id=
     claude_cwd=$(jq -r '.labels["claude.cwd"] // empty' <<<"$info" 2>/dev/null) || claude_cwd=
@@ -214,31 +213,12 @@ claude_goal_verified() { # <manifest> <goal-id> <info-json>
     if ! grep -Fq '"goal_status"' "$f" 2>/dev/null || ! grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null; then
       continue
     fi
-    # shellcheck disable=SC2016 # jq variables, not shell variables.
-    if jq -nRe --slurpfile m "$manifest" --arg ref "$ref" --arg brief "$brief" '
-      def trim_ws: sub("^[ \t\r\n]+"; "") | sub("[ \t\r\n]+$"; "");
-      def matches($c; $obj; $brief; $suffix):
-        if $c == ($obj + " (brief: " + $brief + ")") then true
-        elif ($c | endswith($suffix + ")")) then
-          ($c | rindex(" (brief: ")) as $idx
-          | if $idx == null then false
-            else
-              ($c[0:$idx]) as $o
-              | ($c[($idx + 10):-1]) as $b
-              | ($b == $brief or ($b | endswith("/" + $suffix)) or $b == $suffix)
-              and ($o == $obj or ($o | trim_ws) == ($obj | trim_ws))
-            end
-        else false end;
-      ($m[0].objective) as $obj
-      | ("goals/" + $ref + "/brief.md") as $suffix
-      | any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
-          .type == "attachment"
-          and (.isSidechain != true)
-          and (.attachment | type == "object"
-            and .type == "goal_status"
-            and .sentinel == true
-            and (.condition | type) == "string"
-            and matches(.condition; $obj; $brief; $suffix)))
+    # shellcheck disable=SC2016 # $suffix is a jq variable, not a shell variable.
+    if jq -nRe --arg suffix "goals/$ref/brief.md)" '
+      any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
+        .type == "attachment" and .isSidechain != true
+        and (.attachment | type == "object" and .type == "goal_status" and .sentinel == true
+          and (.condition | type) == "string" and (.condition | endswith($suffix))))
     ' "$f" >/dev/null 2>&1; then
       return 0
     fi
@@ -393,17 +373,10 @@ if [ "$cmd" = board ]; then
       [.[] | (.labels | if type == "object" then . else {} end) as $l
         | (.status | if type == "object" then . else {} end) as $st
         | select(($l.lane_of | s) == $c)
-        | ((.argv | type) == "array" and (.argv | length) > 1
+        | ((.state == "live") and (.argv | type) == "array" and (.argv | length) > 1
             and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
-            and .foreground.argv == [.argv[0]]) as $plain_shell
-        | ((.title | type) == "string" and (.title == "OpenCode" or (.title | startswith("OC | ")))) as $oc_title
-        | ((.foreground | type) == "object"
-            and (((.foreground.name // "") == "opencode")
-              or ((.foreground.argv | type) == "array" and (.argv | type) == "array"
-                  and (.argv | length) > 1 and .foreground.argv == .argv))) as $oc_fg
-        | ((.state == "live") and ($plain_shell | not)
-            and ($oc_title or ($l.goal_mode == "managed" and $oc_fg) or ((.foreground.name? // "") == "opencode"))) as $oc_live
-        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), oc_live:$oc_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
+            and .foreground.argv != [.argv[0]]) as $launch_live
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
 
@@ -429,7 +402,7 @@ if [ "$cmd" = board ]; then
       | (if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
          elif .lane_state == "escalated" then "needs-coordinator"
          elif .goal_startup == "pending" then "starting"
-         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.oc_live != true))) then "exited"
+         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
          elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
          elif .lane_state == "working" then "working"
          elif .lane_state == "done" then "done"

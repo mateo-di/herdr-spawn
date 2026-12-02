@@ -252,13 +252,12 @@ for (const surface of ['herdr', 'hc']) {
     assert.equal((await f.goalOf('builtin-cc')).goal_verification, 'unverified');
 
     // A transcript for THIS lane with a plain user row (no sentinel), non-sentinel goal_status,
-    // sidechain sentinel, or sentinel for a different objective still reports unverified.
+    // or sidechain sentinel still reports unverified.
     const myBrief = f.briefOf(before.goal_id);
     await f.writeTranscript(projectDir, 'my-builtin-session', [
       JSON.stringify({ type: 'user', message: { role: 'user', content: `/goal ${obj} (brief: ${myBrief})` } }),
       sentinelRow(`${obj} (brief: ${myBrief})`, { attachment: { sentinel: false } }),
       sentinelRow(`${obj} (brief: ${myBrief})`, { top: { isSidechain: true } }),
-      sentinelRow(`Different objective (brief: ${myBrief})`),
     ]);
     assert.equal((await f.goalOf('builtin-cc')).goal_verification, 'unverified');
 
@@ -323,13 +322,12 @@ test('OpenCode lane in Herdr app succeeds when running without hc OSC 7501 statu
   // Tab rename ran because spawn did not fail during wait_for_hc_agent.
   assert.match(await readFile(f.uiLog, 'utf8'), /do tab\.rename --id tbspawn-\S+ --name oc-live/);
 
-  // 2. Running OpenCode lane with terminal title disabled (title empty) still succeeds after settle window
-  //    when startup mark was written and foreground stays on the launch.
+  // 2. Running OpenCode lane with direct opencode foreground and empty title also succeeds after settle window.
   const noTitle = await f.spawnLane('opencode', 'oc-notitle', 'Run OpenCode without title', {
     MOCK_HC_STATUS: 'null',
     MOCK_HC_STATE: 'live',
     MOCK_HC_TITLE: '',
-    MOCK_HC_FG: 'launch',
+    MOCK_HC_FG: 'opencode',
   });
   const noTitleTerm = noTitle.stdout.trim().split(' ')[0];
   assert.equal(noTitle.stdout.trim(), `${noTitleTerm} oc-notitle opencode unknown`);
