@@ -233,20 +233,34 @@ _post_cleanup() {
   [ -z "$_post_tmp_lock" ] || rm -f "$_post_tmp_lock" 2>/dev/null || true
 }
 
-_rollback_lock() { # <lock_path> <lock_created> <lock_prev_val> <locks_dir> <id>
-  local lp=$1 created=$2 prev=$3 ldir=$4 lid=$5 tmp_rb
-  if [ "$created" = 1 ]; then
-    rm -f "$lp" 2>/dev/null || true
-  elif [ -n "$prev" ]; then
-    if [ -L "$lp" ]; then
-      tmp_rb=$ldir/.tmp-rb-$lid
-      if ln -s "$prev" "$tmp_rb" 2>/dev/null; then
-        mv -f "$tmp_rb" "$lp" 2>/dev/null || rm -f "$tmp_rb" 2>/dev/null || true
-      fi
-    else
+_rollback_lock() { # <op> <lock-path> <our-val> <prev-val> <reclaim-dir> <locks-dir> <id>
+  local op=$1 lp=$2 our_val=$3 prev=$4 reclaim=$5 ldir=$6 lid=$7 tmp_rb
+  case $op in
+    free)
+      [ -n "$prev" ] || return 0
       ln -s "$prev" "$lp" 2>/dev/null || true
-    fi
-  fi
+      ;;
+    refresh)
+      [ -n "$prev" ] || return 0
+      if _acquire_reclaim_guard "$reclaim"; then
+        if [ "$(readlink "$lp" 2>/dev/null || true)" = "$our_val" ]; then
+          tmp_rb=$ldir/.tmp-rb-$lid
+          if ln -s "$prev" "$tmp_rb" 2>/dev/null; then
+            mv -f "$tmp_rb" "$lp" 2>/dev/null || rm -f "$tmp_rb" 2>/dev/null || true
+          fi
+        fi
+        rmdir "$reclaim" 2>/dev/null || true
+      fi
+      ;;
+    create)
+      if _acquire_reclaim_guard "$reclaim"; then
+        if [ "$(readlink "$lp" 2>/dev/null || true)" = "$our_val" ]; then
+          rm -f "$lp" 2>/dev/null || true
+        fi
+        rmdir "$reclaim" 2>/dev/null || true
+      fi
+      ;;
+  esac
 }
 
 sha256_file() { # <file>
@@ -566,14 +580,15 @@ cmd_post() {
     die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
   fi
 
-  local lock_created=0 lock_prev_val=""
+  local lock_op="" lock_our_val="" lock_prev_val="" reclaim=""
   if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
-    local lock_val cur owner_id rest owner_name cur_exp holder reclaim tmp_lock
+    local lock_val cur owner_id rest owner_name cur_exp holder tmp_lock
     reclaim=$locks_dir/.reclaim-$lock_key
     if [ "$type" = resource-lock ]; then
       lock_val="${from_id}:${from}:${expires_at}"
       if [ "$is_refresh" = false ] && ln -s "$lock_val" "$lock_path" 2>/dev/null; then
-        lock_created=1
+        lock_op=create
+        lock_our_val=$lock_val
       else
         if [ ! -L "$lock_path" ]; then
           [ ! -e "$lock_path" ] || die "post: lock path $lock_path is not a symlink"
@@ -582,7 +597,8 @@ cmd_post() {
           fi
           is_refresh=false
           ln -s "$lock_val" "$lock_path" 2>/dev/null || die "post: could not claim lock for $ref"
-          lock_created=1
+          lock_op=create
+          lock_our_val=$lock_val
         else
           cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
           if [[ $cur == *:*:* ]]; then
@@ -620,6 +636,8 @@ cmd_post() {
             _post_tmp_lock=""
             rmdir "$reclaim" 2>/dev/null || true
             is_refresh=true
+            lock_op=refresh
+            lock_our_val=$lock_val
           elif [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
             if [ "$posted_count" -ge "$budget" ]; then
               die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
@@ -649,7 +667,8 @@ cmd_post() {
             fi
             rmdir "$reclaim" 2>/dev/null || true
             is_refresh=false
-            lock_created=1
+            lock_op=create
+            lock_our_val=$lock_val
           else
             die "post: resource '$ref' is locked by ${owner_name:-another lane} (expires at ${cur_exp:-unknown})"
           fi
@@ -694,6 +713,7 @@ cmd_post() {
         die "post: could not remove lock for $ref"
       fi
       rmdir "$reclaim" 2>/dev/null || true
+      lock_op=free
     fi
   fi
 
@@ -719,21 +739,21 @@ cmd_post() {
        + (if $is_owner_free then {owner_free: true} else {} end)' \
       >"$tmp_event"
   ); then
-    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
+    _rollback_lock "$lock_op" "$lock_path" "$lock_our_val" "$lock_prev_val" "$reclaim" "$locks_dir" "$id"
     die "post: could not write event file"
   fi
   if ! chmod 600 -- "$tmp_event" 2>/dev/null; then
-    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
+    _rollback_lock "$lock_op" "$lock_path" "$lock_our_val" "$lock_prev_val" "$reclaim" "$locks_dir" "$id"
     die "post: could not restrict event file to mode 600"
   fi
   if ! mv -f -- "$tmp_payload" "$payload_path" 2>/dev/null; then
-    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
+    _rollback_lock "$lock_op" "$lock_path" "$lock_our_val" "$lock_prev_val" "$reclaim" "$locks_dir" "$id"
     die "post: could not publish payload file"
   fi
   _post_tmp_payload=""
   if ! mv -f -- "$tmp_event" "$event_path" 2>/dev/null; then
     rm -f "$payload_path" 2>/dev/null || true
-    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
+    _rollback_lock "$lock_op" "$lock_path" "$lock_our_val" "$lock_prev_val" "$reclaim" "$locks_dir" "$id"
     die "post: could not publish event file"
   fi
   _post_tmp_event=""
