@@ -96,19 +96,6 @@ async function declareCoordinator($, turn) {
   whenIdle($, turn)
   const rules = ran.stdout.trim()
   let summary = 'Declared this session as a herdr-spawn coordinator.'
-  try {
-    const id = await $.session.id()
-    const state = (await $.env.get('XDG_STATE_HOME')) || `${await $.env.get('HOME')}/.local/state`
-    const reqPath = `${state}/herdr-spawn/identity/${id}.json`
-    if (await $.fs.exists(reqPath)) {
-      const req = JSON.parse(await $.fs.read(reqPath))
-      if (req.sessionId === id && req.name && req.color) {
-        summary = `Declared coordinator (${req.name}, ${req.color}).`
-      }
-    }
-  } catch {
-    // Summary falls back to the generic message; identity application still runs via whenIdle.
-  }
   if (ran.stderr.includes('not inside Herdr')) {
     summary += ' (not inside Herdr; no terminal or pane was labeled)'
   }

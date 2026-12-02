@@ -375,8 +375,7 @@ test('/coordinator declares via lane.sh, injects rules context, and triggers ide
     init: { env: { CLAUDE_PLUGIN_ROOT: '/plugin', CLAUDE_CODE_SESSION_ID: id } },
   }]);
   assert.equal(result.isTextDisplayOnly, true);
-  assert.match(result.text, /coord-repo/);
-  assert.match(result.text, /orange/);
+  assert.equal(result.text, 'Declared this session as a herdr-spawn coordinator.');
   assert.deepEqual(result.context, ['You are a herdr-spawn coordinator.\n- Keep lanes moving.']);
   // Still inside/just after command.run, identity runs once the idle timer fires.
   assert.deepEqual(session.commands, []);

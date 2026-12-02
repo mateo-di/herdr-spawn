@@ -14,7 +14,7 @@ Today a session becomes a coordinator only when `spawn.sh --lane` writes `$XDG_S
 ### 2. Marker
 
 - **Options**: (a) state file only (invisible to `hc`/`herdr` queries from other sessions); (b) `role=coordinator` label (risks colliding with user/external labels); (c) `lane_role=coordinator` on the Herdr terminal (`hc label`) or pane (`herdr pane report-metadata --source herdr-spawn-role --token lane_role=coordinator`).
-- **Choice**: **(c)**. Matches the `lane_*` namespace (`lane_of`, `lane_mode`, `lane_state`). A dedicated TUI metadata source (`herdr-spawn-role`) avoids overwriting `--source herdr-spawn` or `--source herdr-spawn-goal`. `lane.sh board`, hooks, and other sessions can read `lane_role=coordinator` directly from Herdr.
+- **Choice**: **(c)**. Matches the `lane_*` namespace (`lane_of`, `lane_mode`, `lane_state`). A dedicated TUI metadata source (`herdr-spawn-role`) avoids overwriting `--source herdr-spawn` or `--source herdr-spawn-goal`. Other sessions and tools can read `lane_role=coordinator` directly from Herdr.
 
 ### 3. Identity right away
 
