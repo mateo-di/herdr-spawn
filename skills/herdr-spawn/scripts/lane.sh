@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
+#                           lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" <detail-file>
+#       (lane or coord):    lane.sh events [--coordinator <coord>] [--lane <name>] [--type <type>] | peers [--coordinator <coord>]
+#                           lane.sh wait-event --type <type> --ref <ref> [--coordinator <coord>] [--timeout <s>] [--poll <s>]
 #       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
@@ -20,10 +23,12 @@
 # No watcher runs there, so done, escalate and milestone send the notice to the coordinator themselves (or queue it for a
 # detached deliverer when the coordinator is busy), and hc notes the parent when a child is blocked, errors or exits.
 # Needs HC_TERMINAL_ID, LANE_COORDINATOR and LANE_MODE in a lane.
+# post, events, peers and wait-event implement the pull-only shared typed board under /tmp/herdr-spawn-board-<uid>/
+# (override HERDR_SPAWN_BOARD_DIR) with zero coordinator wakes.
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" <detail-file> | events [--coordinator <coord>] [--lane <name>] [--type <type>] | peers [--coordinator <coord>] | wait-event --type <type> --ref <ref> [--coordinator <coord>] [--timeout <s>] [--poll <s>] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 command -v jq >/dev/null || die "jq is required"
@@ -169,17 +174,590 @@ note() {
   printf '%s' "$t"
 }
 
+# Shared typed board helpers (pull-only, zero coordinator wakes).
+is_private_dir() { # <dir>
+  local d=$1
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -n "$(find "$d" -prune -perm 0700 -print 2>/dev/null)" ]
+}
+
+validate_board_root_path() { # <dir>
+  local LC_ALL=C dir=$1
+  [[ $dir =~ ^/[A-Za-z0-9._/-]+$ ]] ||
+    die "HERDR_SPAWN_BOARD_DIR must be an absolute path of letters, digits and . _ - /: $dir"
+  if [[ $dir == *"/../"* || $dir == *"/.." || $dir == "/.." ]]; then
+    die "HERDR_SPAWN_BOARD_DIR must not contain .. segments: $dir"
+  fi
+}
+
+ensure_private_dir() { # <dir> <label>
+  local d=$1 label=$2
+  # shellcheck disable=SC2174 # only the deepest directory is ours; the check below rejects a wrong mode
+  [ -L "$d" ] || (umask 077; mkdir -p -m 700 "$d") 2>/dev/null ||
+    die "could not create $label $d; set HERDR_SPAWN_BOARD_DIR to an absolute directory you can write"
+  is_private_dir "$d" ||
+    die "$label $d is not private; it must be a real directory owned by you with mode 0700; set HERDR_SPAWN_BOARD_DIR to another directory"
+}
+
+sha256_file() { # <file>
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" | awk '{print $1}'
+  else
+    die "sha256sum or shasum is required"
+  fi
+}
+
+sha256_str() { # <string>
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  else
+    die "sha256sum or shasum is required"
+  fi
+}
+
+safe_ref_key() { # <ref>
+  local LC_ALL=C ref=$1 clean hash
+  if [[ $ref =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] && [ "$ref" != "." ] && [ "$ref" != ".." ]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  clean=${ref//[!A-Za-z0-9_-]/_}
+  clean=${clean:0:64}
+  [ -n "$clean" ] || clean=ref
+  hash=$(sha256_str "$ref")
+  printf 'k_%s_%s' "$clean" "${hash:0:12}"
+}
+
+resolve_coordinator() { # [coord_arg]
+  local coord_arg=${1:-} info addr
+  if [ -n "$coord_arg" ]; then
+    if [ "$app" = 1 ]; then
+      info=$(unset HC_TERMINAL_ID; hc get "$coord_arg" --json 2>/dev/null) || info=
+      addr=$(jq -r '.address // empty' <<<"$info" 2>/dev/null) || addr=
+      if [ -n "$addr" ]; then
+        printf '%s' "$addr"
+        return 0
+      fi
+    fi
+    printf '%s' "$coord_arg"
+    return 0
+  fi
+  if [ -n "${LANE_COORDINATOR:-}" ]; then
+    printf '%s' "$LANE_COORDINATOR"
+    return 0
+  fi
+  if [ "$app" = 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
+    printf '%s' "$HC_TERMINAL_ID"
+    return 0
+  fi
+  if [ "$app" = 0 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    printf '%s' "$HERDR_PANE_ID"
+    return 0
+  fi
+  die "could not determine coordinator; pass --coordinator <coord> or set LANE_COORDINATOR"
+}
+
+# A Herdr restart drops the lane's LANE_* exports but keeps HERDR_PANE_ID and the agent_session. Read the tokens
+# from this pane, or restore them from the record spawn.sh left, before the usual "is not set" checks. A lane with
+# the needed exports set never calls herdr here.
+restore_tui_lane_env() { # <need_mode: 0|1>
+  local need_mode=$1 fallback=0 info of mode session match count record rs agents
+  if { [ -z "${LANE_COORDINATOR:-}" ] || { [ "$need_mode" = 1 ] && [ -z "${LANE_MODE:-}" ]; }; } && [ -n "${HERDR_PANE_ID:-}" ]; then
+    fallback=1
+    info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info=
+    if [ -n "$info" ]; then
+      read -r of mode < <(jq -r '.result.agent | "\(.tokens.lane_of // "-") \(.tokens.lane_mode // "-")"' <<<"$info") || of=-
+      if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]] && { [ "$need_mode" = 0 ] || [ "$mode" = unit ] || [ "$mode" = driver ]; }; then
+        LANE_COORDINATOR=$of
+        if [ "$mode" = unit ] || [ "$mode" = driver ]; then LANE_MODE=$mode; fi
+      else
+        session=$(jq -r '.result.agent.agent_session.value // empty' <<<"$info")
+        if [ -n "$session" ]; then
+          match=
+          count=0
+          for record in "$statedir"/goals/g.*/lane.json; do
+            [ -f "$record" ] || continue
+            rs=$(jq -r '.agent_session // empty' "$record" 2>/dev/null) || rs=
+            [ "$rs" = "$session" ] || continue
+            match=$record
+            count=$((count + 1))
+          done
+          agents=$(herdr agent list 2>/dev/null) || agents=
+          if [ "$count" -eq 1 ] && [ -n "$agents" ]; then
+            touched=0
+            restore_one "$match" "$agents"
+            if [ "$touched" = 1 ]; then
+              of=$(jq -r '.lane_of // empty' "$match")
+              mode=$(jq -r '.lane_mode // empty' "$match")
+              start_watcher "$of"
+              LANE_COORDINATOR=$of LANE_MODE=$mode
+            fi
+          fi
+        fi
+      fi
+    fi
+  fi
+  if [ "$fallback" = 1 ] && { [ -z "${LANE_COORDINATOR:-}" ] || { [ "$need_mode" = 1 ] && [ -z "${LANE_MODE:-}" ]; }; }; then
+    die "pane $HERDR_PANE_ID has no lane tokens and no single lane record matches its agent_session; if Herdr restarted, ask your coordinator to run lane.sh restore, otherwise spawn with --lane"
+  fi
+}
+
+print_board_events_footer() { # <coordinator>
+  local LC_ALL=C coord=$1 root coord_key coord_dir events_dir now footer f
+  local event_files=()
+  root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
+  [[ $root =~ ^/[A-Za-z0-9._/-]+$ ]] || return 0
+  if [[ $root == *"/../"* || $root == *"/.." || $root == "/.." ]]; then return 0; fi
+  is_private_dir "$root" || return 0
+  coord_key=${coord//[!A-Za-z0-9_-]/_}
+  coord_dir=$root/$coord_key
+  events_dir=$coord_dir/events
+  is_private_dir "$coord_dir" || return 0
+  is_private_dir "$events_dir" || return 0
+  for f in "$events_dir"/*.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    event_files+=("$f")
+  done
+  [ "${#event_files[@]}" -gt 0 ] || return 0
+  now=$(date +%s)
+  footer=$(jq -sr --argjson now "$now" '
+    length as $n
+    | ([.[] | select(.type == "dep-changed")] | length) as $dep
+    | ([.[] | select((.expires_at // 0) > 0 and $now >= (.expires_at // 0))] | length) as $exp
+    | if $n > 0 then "board: \($n) events (\($dep) dep-changed, \($exp) expired)" else empty end
+  ' "${event_files[@]}" 2>/dev/null) || footer=
+  [ -z "$footer" ] || printf '%s\n' "$footer"
+}
+
+cmd_post() {
+  local LC_ALL=C
+  local ref="" to="" ttl="" has_to=false has_ttl=0
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --ref) [ $# -ge 2 ] || die "post: --ref requires a value"; ref=$2; shift 2 ;;
+      --to) [ $# -ge 2 ] || die "post: --to requires a value"; to=$2; has_to=true; shift 2 ;;
+      --ttl) [ $# -ge 2 ] || die "post: --ttl requires a value"; ttl=$2; has_ttl=1; shift 2 ;;
+      --) shift; while [ $# -gt 0 ]; do pos+=("$1"); shift; done ;;
+      -*) die "post: unknown option: $1" ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  [ "${#pos[@]}" -eq 3 ] || die "usage: lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" <detail-file>"
+  local type=${pos[0]} summary_raw=${pos[1]} detail_file=${pos[2]}
+
+  case $type in
+    artifact-ready|dep-changed|resource-lock|resource-free) ;;
+    *) die "post: invalid event type '$type' (allowed: artifact-ready, dep-changed, resource-lock, resource-free)" ;;
+  esac
+
+  [ -n "$ref" ] || die "post: --ref is required and must be non-empty"
+  [ "${#ref}" -le 128 ] || die "post: --ref must be at most 128 characters"
+  [[ $ref =~ ^[[:print:]]+$ ]] && [[ $ref =~ [^[:space:]] ]] ||
+    die "post: --ref must be single-line printable ASCII"
+  if [ "$ref" = ".." ] || [[ $ref == "../"* ]] || [[ $ref == *"/.." ]] || [[ $ref == *"/../"* ]]; then
+    die "post: --ref must not contain .. path segments"
+  fi
+
+  if [ "$has_to" = true ]; then
+    [[ $to =~ ^[a-z][a-z0-9_-]{0,31}$ ]] ||
+      die "post: --to must match ^[a-z][a-z0-9_-]{0,31}$ (got '$to')"
+  fi
+
+  if [ "$has_ttl" = 0 ]; then
+    case $type in
+      dep-changed) ttl=900 ;;
+      resource-lock) ttl=180 ;;
+      artifact-ready|resource-free) ttl=0 ;;
+    esac
+  else
+    [[ $ttl =~ ^[0-9]+$ ]] || die "post: --ttl must be a non-negative integer (got '$ttl')"
+    ttl=$((10#$ttl))
+    [ "$type" != resource-lock ] || [ "$ttl" -gt 0 ] || die "post: resource-lock requires --ttl > 0"
+  fi
+
+  local summary
+  summary=$(printf '%s' "$summary_raw" | tr -d '[:cntrl:]')
+  [[ $summary =~ [^[:space:]] ]] || die "post: summary must be non-empty"
+  [ "${#summary}" -le 79 ] || die "post: summary must be at most 79 characters (got ${#summary})"
+
+  [ -f "$detail_file" ] && [ -r "$detail_file" ] || die "post: detail file is not a readable regular file: $detail_file"
+  [ -s "$detail_file" ] || die "post: detail file is empty: $detail_file"
+  local size
+  size=$(wc -c <"$detail_file") || die "post: could not read detail file: $detail_file"
+  size=$(printf '%s' "$size" | tr -d '[:space:]')
+  [ "$size" -le 262144 ] || die "post: detail file is larger than 262144 bytes: $detail_file"
+
+  local dedup_window=${HERDR_SPAWN_DEDUP_WINDOW:-120}
+  local budget=${HERDR_SPAWN_PEER_BUDGET:-5}
+  [[ $dedup_window =~ ^[0-9]+$ ]] || die "post: HERDR_SPAWN_DEDUP_WINDOW must be a non-negative integer"
+  [[ $budget =~ ^[0-9]+$ ]] || die "post: HERDR_SPAWN_PEER_BUDGET must be a non-negative integer"
+  dedup_window=$((10#$dedup_window))
+  budget=$((10#$budget))
+
+  local info from of
+  if [ "$app" = 1 ]; then
+    info=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null) || info='{}'
+    if [ -z "${LANE_COORDINATOR:-}" ]; then
+      of=$(jq -r '.labels.lane_of // empty' <<<"$info" 2>/dev/null) || of=''
+      if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]]; then LANE_COORDINATOR=$of; fi
+    fi
+    : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
+    from=$(jq -r '.name // empty' <<<"$info" 2>/dev/null) || from=''
+    from=$(printf '%s' "$from" | tr -d '[:cntrl:]')
+    [ -n "$from" ] || from=$HC_TERMINAL_ID
+  else
+    restore_tui_lane_env 0
+    : "${HERDR_PANE_ID:?lane.sh post runs inside a lane: HERDR_PANE_ID is not set}"
+    : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
+    info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info='{}'
+    from=$(jq -r '.result.agent.name // empty' <<<"$info" 2>/dev/null) || from=''
+    from=$(printf '%s' "$from" | tr -d '[:cntrl:]')
+    [ -n "$from" ] || from=$HERDR_PANE_ID
+  fi
+
+  local root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
+  validate_board_root_path "$root"
+  ensure_private_dir "$root" "the board directory"
+  local coord_key=${LANE_COORDINATOR//[!A-Za-z0-9_-]/_}
+  local coord_dir=$root/$coord_key
+  local events_dir=$coord_dir/events
+  local payloads_dir=$coord_dir/payloads
+  local locks_dir=$coord_dir/locks
+  ensure_private_dir "$coord_dir" "the coordinator board directory"
+  ensure_private_dir "$events_dir" "the board events directory"
+  ensure_private_dir "$payloads_dir" "the board payloads directory"
+  ensure_private_dir "$locks_dir" "the board locks directory"
+
+  local id=$stamp
+  local now=${stamp%%-*}
+  local expires_at=0
+  if [ "$ttl" -gt 0 ]; then expires_at=$((now + ttl)); fi
+  local sha
+  sha=$(sha256_file "$detail_file") || die "post: could not compute sha256 for $detail_file"
+  [ -n "$sha" ] || die "post: could not compute sha256 for $detail_file"
+
+  local event_files=() f
+  for f in "$events_dir"/*.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    event_files+=("$f")
+  done
+
+  if [ "${#event_files[@]}" -gt 0 ] && [ "$dedup_window" -gt 0 ]; then
+    if jq -s -e \
+      --arg from "$from" \
+      --arg to "$to" \
+      --argjson has_to "$has_to" \
+      --arg type "$type" \
+      --arg ref "$ref" \
+      --arg sha "$sha" \
+      --argjson now "$now" \
+      --argjson win "$dedup_window" \
+      '(if $has_to then $to else null end) as $target
+       | any(.[]; .from == $from and .to == $target and .type == $type and .ref == $ref and .sha256 == $sha and (($now - (.ts // 0)) < $win))' \
+      "${event_files[@]}" >/dev/null 2>&1; then
+      die "post: duplicate $type event for ref '$ref' within ${dedup_window}s window"
+    fi
+  fi
+
+  local posted_count=0
+  if [ "${#event_files[@]}" -gt 0 ]; then
+    posted_count=$(jq -s --arg from "$from" '[.[] | select(.from == $from)] | length' "${event_files[@]}") || posted_count=0
+  fi
+  if [ "$posted_count" -ge "$budget" ]; then
+    die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
+  fi
+
+  if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
+    local lock_key lock_path lock_val cur cur_owner cur_exp tmp_lock holder expired_lock
+    lock_key=$(safe_ref_key "$ref")
+    lock_path=$locks_dir/$lock_key
+    if [ "$type" = resource-lock ]; then
+      lock_val="${from}:${expires_at}"
+      if ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+        if [ ! -L "$lock_path" ]; then
+          [ ! -e "$lock_path" ] || die "post: lock path $lock_path is not a symlink"
+          ln -s "$lock_val" "$lock_path" 2>/dev/null || die "post: could not claim lock for $ref"
+        else
+          cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+          cur_owner=${cur%:*}
+          cur_exp=${cur##*:}
+          if [ "$cur_owner" = "$from" ]; then
+            tmp_lock=$locks_dir/.tmp-$id
+            ln -s "$lock_val" "$tmp_lock" 2>/dev/null || die "post: could not refresh lock for $ref"
+            mv -f "$tmp_lock" "$lock_path" 2>/dev/null || { rm -f "$tmp_lock"; die "post: could not refresh lock for $ref"; }
+          elif [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+            local reclaim=$locks_dir/.reclaim-$lock_key
+            if mkdir "$reclaim" 2>/dev/null; then
+              # Re-verify expiry inside the atomic reclaim guard so we never unlink a fresh claim.
+              cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+              cur_exp=${cur##*:}
+              if [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+                rm -f "$lock_path" 2>/dev/null || { rmdir "$reclaim" 2>/dev/null || true; die "post: could not clear expired lock for $ref"; }
+              fi
+              rmdir "$reclaim" 2>/dev/null || true
+            fi
+            if ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+              holder=$(readlink "$lock_path" 2>/dev/null) || holder="another lane"
+              die "post: resource '$ref' is locked by ${holder%:*}"
+            fi
+          else
+            die "post: resource '$ref' is locked by $cur_owner (expires at $cur_exp)"
+          fi
+        fi
+      fi
+    else
+      if [ -L "$lock_path" ]; then
+        cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+        cur_owner=${cur%:*}
+        cur_exp=${cur##*:}
+        expired_lock=0
+        if [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+          expired_lock=1
+        fi
+        if [ "$cur_owner" != "$from" ] && [ "$expired_lock" = 0 ]; then
+          die "post: resource '$ref' is locked by $cur_owner; only the owner can free an active lock"
+        fi
+        rm -f "$lock_path" 2>/dev/null || die "post: could not remove lock for $ref"
+      elif [ -e "$lock_path" ]; then
+        die "post: lock path $lock_path is not a symlink"
+      fi
+    fi
+  fi
+
+  local payload_path=$payloads_dir/$id.md
+  local event_path=$events_dir/$id.json
+  local tmp_event=$events_dir/.tmp-$id.json
+  (umask 077; cp -- "$detail_file" "$payload_path") 2>/dev/null || die "post: could not copy detail file to $payload_path"
+  chmod 600 -- "$payload_path" 2>/dev/null || die "post: could not restrict payload copy to mode 600: $payload_path"
+
+  (
+    umask 077
+    jq -nc \
+      --arg id "$id" \
+      --argjson ts "$now" \
+      --arg from "$from" \
+      --arg to "$to" \
+      --argjson has_to "$has_to" \
+      --arg type "$type" \
+      --arg ref "$ref" \
+      --arg summary "$summary" \
+      --arg file "$payload_path" \
+      --arg sha256 "$sha" \
+      --argjson expires_at "$expires_at" \
+      '{id: $id, ts: $ts, from: $from, to: (if $has_to then $to else null end), type: $type, ref: $ref, summary: $summary, file: $file, sha256: $sha256, expires_at: $expires_at}' \
+      >"$tmp_event"
+  ) || { rm -f "$tmp_event"; die "post: could not write event file"; }
+  chmod 600 -- "$tmp_event" 2>/dev/null || { rm -f "$tmp_event"; die "post: could not restrict event file to mode 600"; }
+  mv -f -- "$tmp_event" "$event_path" || { rm -f "$tmp_event"; die "post: could not publish event file"; }
+
+  printf 'lane.sh: posted %s %s (%s)\n' "$type" "$id" "$payload_path"
+}
+
+cmd_events() {
+  local coord_arg="" filter_lane="" filter_type=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --coordinator) [ $# -ge 2 ] && [ -n "$2" ] || die "events: --coordinator requires a value"; coord_arg=$2; shift 2 ;;
+      --lane) [ $# -ge 2 ] && [ -n "$2" ] || die "events: --lane requires a value"; filter_lane=$2; shift 2 ;;
+      --type) [ $# -ge 2 ] && [ -n "$2" ] || die "events: --type requires a value"; filter_type=$2; shift 2 ;;
+      *) die "usage: lane.sh events [--coordinator <coord>] [--lane <name>] [--type <type>]" ;;
+    esac
+  done
+  local coordinator
+  coordinator=$(resolve_coordinator "$coord_arg") || exit 1
+  local root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
+  validate_board_root_path "$root"
+  if [ ! -e "$root" ] && [ ! -L "$root" ]; then
+    echo "no events"
+    return 0
+  fi
+  is_private_dir "$root" ||
+    die "the board directory $root is not private; it must be a real directory owned by you with mode 0700"
+  local coord_key=${coordinator//[!A-Za-z0-9_-]/_}
+  local coord_dir=$root/$coord_key
+  local events_dir=$coord_dir/events
+  if [ ! -e "$coord_dir" ] && [ ! -L "$coord_dir" ]; then
+    echo "no events"
+    return 0
+  fi
+  is_private_dir "$coord_dir" || die "the coordinator board directory $coord_dir is not private"
+  if [ ! -e "$events_dir" ] && [ ! -L "$events_dir" ]; then
+    echo "no events"
+    return 0
+  fi
+  is_private_dir "$events_dir" || die "the board events directory $events_dir is not private"
+
+  local event_files=() f
+  for f in "$events_dir"/*.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    event_files+=("$f")
+  done
+  if [ "${#event_files[@]}" -eq 0 ]; then
+    echo "no events"
+    return 0
+  fi
+  local now out
+  now=$(date +%s)
+  out=$(jq -sc \
+    --arg lane "$filter_lane" \
+    --arg type "$filter_type" \
+    --argjson now "$now" \
+    '[.[] | select(($lane == "" or .from == $lane or .to == $lane) and ($type == "" or .type == $type))
+       | . + {expired: ((.expires_at // 0) > 0 and $now >= (.expires_at // 0))}]
+     | sort_by([.ts, .id])
+     | .[]' "${event_files[@]}") || die "events: could not read board events"
+  if [ -z "$out" ]; then
+    echo "no events"
+  else
+    printf '%s\n' "$out"
+  fi
+}
+
+cmd_peers() {
+  local coord_arg=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --coordinator) [ $# -ge 2 ] && [ -n "$2" ] || die "peers: --coordinator requires a value"; coord_arg=$2; shift 2 ;;
+      *) die "usage: lane.sh peers [--coordinator <coord>]" ;;
+    esac
+  done
+  local coordinator surface self_id="" self_name="" self_info
+  coordinator=$(resolve_coordinator "$coord_arg") || exit 1
+  if [ "$app" = 1 ]; then
+    surface=app
+    if [ -n "${HC_TERMINAL_ID:-}" ] && [ "$HC_TERMINAL_ID" != "$coordinator" ]; then
+      self_id=$HC_TERMINAL_ID
+      self_info=$(unset HC_TERMINAL_ID; hc get "$self_id" --json 2>/dev/null) || self_info='{}'
+      self_name=$(jq -r '.name // empty' <<<"$self_info" 2>/dev/null) || self_name=''
+      [ -n "$self_name" ] || self_name=$self_id
+    fi
+  else
+    surface=tui
+    if [ -n "${HERDR_PANE_ID:-}" ] && [ "$HERDR_PANE_ID" != "$coordinator" ]; then
+      self_id=$HERDR_PANE_ID
+      self_info=$(herdr agent get "$self_id" 2>/dev/null) || self_info='{}'
+      self_name=$(jq -r '.result.agent.name // empty' <<<"$self_info" 2>/dev/null) || self_name=''
+      [ -n "$self_name" ] || self_name=$self_id
+    fi
+  fi
+  "$here/lanes-of.sh" "$surface" "$coordinator" |
+    jq -r --arg self "$self_name" 'select((.name // "") != "" and .name != $self and .shown != $self) | .shown'
+}
+
+cmd_wait_event() {
+  local LC_ALL=C
+  local wtype="" wref="" coord_arg="" timeout=60 poll=1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --type) [ $# -ge 2 ] && [ -n "$2" ] || die "wait-event: --type requires a value"; wtype=$2; shift 2 ;;
+      --ref) [ $# -ge 2 ] && [ -n "$2" ] || die "wait-event: --ref requires a value"; wref=$2; shift 2 ;;
+      --coordinator) [ $# -ge 2 ] && [ -n "$2" ] || die "wait-event: --coordinator requires a value"; coord_arg=$2; shift 2 ;;
+      --timeout) [ $# -ge 2 ] && [ -n "$2" ] || die "wait-event: --timeout requires a value"; timeout=$2; shift 2 ;;
+      --poll) [ $# -ge 2 ] && [ -n "$2" ] || die "wait-event: --poll requires a value"; poll=$2; shift 2 ;;
+      *) die "usage: lane.sh wait-event --type <type> --ref <ref> [--coordinator <coord>] [--timeout <s>] [--poll <s>]" ;;
+    esac
+  done
+  [ -n "$wtype" ] && [ -n "$wref" ] ||
+    die "usage: lane.sh wait-event --type <type> --ref <ref> [--coordinator <coord>] [--timeout <s>] [--poll <s>]"
+  case $wtype in
+    artifact-ready|dep-changed|resource-lock|resource-free) ;;
+    *) die "wait-event: invalid event type '$wtype'" ;;
+  esac
+  [[ $timeout =~ ^[0-9]+$ ]] || die "wait-event: --timeout must be a non-negative integer"
+  timeout=$((10#$timeout))
+  [[ $poll =~ ^[0-9]+(\.[0-9]+)?$ && $poll =~ [1-9] ]] ||
+    die "wait-event: --poll must be a positive number of seconds"
+
+  local coordinator
+  coordinator=$(resolve_coordinator "$coord_arg") || exit 1
+  local root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
+  validate_board_root_path "$root"
+  local coord_key=${coordinator//[!A-Za-z0-9_-]/_}
+  local coord_dir=$root/$coord_key
+  local events_dir=$coord_dir/events
+  local deadline=$(( $(date +%s) + timeout ))
+  local now match f
+  local event_files=()
+
+  while :; do
+    if [ -L "$root" ] || [ -e "$root" ]; then
+      is_private_dir "$root" ||
+        die "the board directory $root is not private; it must be a real directory owned by you with mode 0700"
+      if [ -L "$coord_dir" ] || [ -e "$coord_dir" ]; then
+        is_private_dir "$coord_dir" || die "the coordinator board directory $coord_dir is not private"
+      fi
+      if [ -L "$events_dir" ] || [ -e "$events_dir" ]; then
+        is_private_dir "$events_dir" || die "the board events directory $events_dir is not private"
+        event_files=()
+        for f in "$events_dir"/*.json; do
+          [ -f "$f" ] && [ ! -L "$f" ] || continue
+          event_files+=("$f")
+        done
+        if [ "${#event_files[@]}" -gt 0 ]; then
+          now=$(date +%s)
+          match=$(jq -sc \
+            --arg type "$wtype" \
+            --arg ref "$wref" \
+            --argjson now "$now" \
+            '[.[] | select(.type == $type and .ref == $ref and (((.expires_at // 0) == 0) or ($now < (.expires_at // 0))))
+               | . + {expired: false}]
+             | sort_by([.ts, .id])
+             | last // empty' "${event_files[@]}" 2>/dev/null) || match=
+          if [ -n "$match" ]; then
+            printf '%s\n' "$match"
+            return 0
+          fi
+        fi
+      fi
+    fi
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then
+      die "wait-event: timed out waiting for $wtype event on ref '$wref' after ${timeout}s"
+    fi
+    sleep "$poll"
+  done
+}
+
 case $cmd in
   done|escalate|milestone)
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
     ;;
   working) [ $# -eq 1 ] || die "$usage" ;;
+  post|events|peers|wait-event) ;;
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
   board) { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ -n "$2" ]; }; } || die "$usage" ;;
   *) die "$usage" ;;
 esac
+
+if [ "$cmd" = post ]; then
+  shift
+  cmd_post "$@"
+  exit 0
+fi
+
+if [ "$cmd" = events ]; then
+  shift
+  cmd_events "$@"
+  exit 0
+fi
+
+if [ "$cmd" = peers ]; then
+  shift
+  cmd_peers "$@"
+  exit 0
+fi
+
+if [ "$cmd" = wait-event ]; then
+  shift
+  cmd_wait_event "$@"
+  exit 0
+fi
 
 if [ "$cmd" = goal ]; then
   lane=$2
@@ -316,6 +894,7 @@ if [ "$cmd" = board ]; then
   if [ "$(jq 'length' <<<"$lanes_json")" -eq 0 ]; then
     [ "$failed" = 0 ] || [ "$failed" -lt "$total" ] || die "could not read $failed of $total lane terminals"
     echo "no lanes for $coordinator"
+    print_board_events_footer "$coordinator"
     [ "$failed" = 0 ] || echo "$unread" >&2
     exit 0
   fi
@@ -367,6 +946,7 @@ if [ "$cmd" = board ]; then
     # shellcheck disable=SC2059
     printf "$fmt" "$status" "$name" "$at" "$age" "$note"
   done
+  print_board_events_footer "$coordinator"
   [ "$failed" = 0 ] || echo "$unread" >&2
   exit 0
 fi
@@ -421,48 +1001,8 @@ if [ "$app" = 1 ]; then
   exit 0
 fi
 
-# A Herdr restart drops the lane's LANE_* exports but keeps HERDR_PANE_ID and the agent_session. Read the tokens
-# from this pane, or restore them from the record spawn.sh left, before the usual "is not set" checks. A lane with
-# both exports set never calls herdr here.
 if [ "$cmd" = "done" ] || [ "$cmd" = escalate ] || [ "$cmd" = milestone ] || [ "$cmd" = working ]; then
-  fallback=0
-  if { [ -z "${LANE_COORDINATOR:-}" ] || [ -z "${LANE_MODE:-}" ]; } && [ -n "${HERDR_PANE_ID:-}" ]; then
-    fallback=1
-    info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info=
-    if [ -n "$info" ]; then
-      read -r of mode < <(jq -r '.result.agent | "\(.tokens.lane_of // "-") \(.tokens.lane_mode // "-")"' <<<"$info") || of=-
-      if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]] && { [ "$mode" = unit ] || [ "$mode" = driver ]; }; then
-        LANE_COORDINATOR=$of LANE_MODE=$mode
-      else
-        session=$(jq -r '.result.agent.agent_session.value // empty' <<<"$info")
-        if [ -n "$session" ]; then
-          match=
-          count=0
-          for record in "$statedir"/goals/g.*/lane.json; do
-            [ -f "$record" ] || continue
-            rs=$(jq -r '.agent_session // empty' "$record" 2>/dev/null) || rs=
-            [ "$rs" = "$session" ] || continue
-            match=$record
-            count=$((count + 1))
-          done
-          agents=$(herdr agent list 2>/dev/null) || agents=
-          if [ "$count" -eq 1 ] && [ -n "$agents" ]; then
-            touched=0
-            restore_one "$match" "$agents"
-            if [ "$touched" = 1 ]; then
-              of=$(jq -r '.lane_of // empty' "$match")
-              mode=$(jq -r '.lane_mode // empty' "$match")
-              start_watcher "$of"
-              LANE_COORDINATOR=$of LANE_MODE=$mode
-            fi
-          fi
-        fi
-      fi
-    fi
-  fi
-  if [ "$fallback" = 1 ] && { [ -z "${LANE_COORDINATOR:-}" ] || [ -z "${LANE_MODE:-}" ]; }; then
-    die "pane $HERDR_PANE_ID has no lane tokens and no single lane record matches its agent_session; if Herdr restarted, ask your coordinator to run lane.sh restore, otherwise spawn with --lane"
-  fi
+  restore_tui_lane_env 1
 fi
 
 : "${HERDR_PANE_ID:?lane.sh $cmd runs inside a lane: HERDR_PANE_ID is not set}"
