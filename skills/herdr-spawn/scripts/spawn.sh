@@ -282,14 +282,13 @@ opencode_config() {
 }
 
 # shellcheck disable=SC2016 # jq variables, not shell variables.
-oc_inline_filter='
-  (env.OPENCODE_CONFIG_CONTENT // "" | if . == "" then {} else fromjson end)
-  | if type != "object" then error("expected one JSON object") else . end
-  | .model = $model
-  | if $plugin != "" and (.plugins | type) == "array"
-      and all(.plugins[]; . != $plugin and (type != "array" or .[0] != $plugin))
-    then .plugins += [$plugin] else . end
-'
+oc_inline_filter='(env.OPENCODE_CONFIG_CONTENT // "" | if . == "" then {} else fromjson end)'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | if type != "object" then error("expected one JSON object") else . end'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | .model = $model'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | if $plugin != "" and (.plugins | type) == "array" and all(.plugins[]; . != $plugin and (type != "array" or .[0] != $plugin)) then .plugins += [$plugin] else . end'
 oc_inline=''
 if [ "$origin:$agent" = builtin:opencode ] && [ -n "$model" ]; then
   inline_plugin=''

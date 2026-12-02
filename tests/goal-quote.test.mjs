@@ -94,7 +94,8 @@ exec "$TEST_SHELL_PATH" --noprofile --rcfile "$TEST_RC_DIR/bashrc" -ic "$2"
   const recordHelper = `#!/usr/bin/env bash
 set -eu
 jq -cn --arg app "$1" --arg session "\${HERDR_SPAWN_SESSION_NAME:-}" --arg config "\${OPENCODE_CONFIG:-}" \\
-  '{$app, $session, $config, argv: $ARGS.positional}' --args -- "\${@:2}" >"$TEST_RECORD"
+  --arg inlineConfig "\${OPENCODE_CONFIG_CONTENT:-}" \\
+  '{$app, $session, $config, $inlineConfig, argv: $ARGS.positional}' --args -- "\${@:2}" >"$TEST_RECORD"
 `;
   await executable(join(fakeBin, 'record-args'), recordHelper);
   await executable(join(fakeBin, 'fake-custom'), '#!/usr/bin/env bash\nexec record-args fake-custom "$@"\n');
@@ -277,12 +278,19 @@ for (const shell of shells) {
 
   test(`lane:opencode launches with special chars in state/brief paths in interactive ${shell.name}`, { skip: !shell.path }, async t => {
     const f = await setupFixture(t, shell.name, shell.path, { nastyState: true });
-    const { recorded } = await f.runSpawn(
+    const { recorded, line } = await f.runSpawn(
       ['--tab', f.workDir, '--lane', 'unit', '--goal', singleLineGoal, 'opencode', laneName, f.brief],
-      { TEST_APP: 'opencode' },
+      { TEST_APP: 'opencode', OPENCODE_CONFIG_CONTENT: JSON.stringify({ permissions: { shell: 'deny' } }) },
     );
+    assert.ok(!line.includes('\n'), `launch line should be single-line: ${line}`);
     assert.equal(recorded.app, 'opencode');
     assert.ok(recorded.config.endsWith('/opencode.json'));
+    const ocConfig = JSON.parse(await readFile(recorded.config, 'utf8'));
+    assert.ok(ocConfig.model, 'expected routed model in opencode.json');
+    assert.deepEqual(JSON.parse(recorded.inlineConfig), {
+      permissions: { shell: 'deny' },
+      model: ocConfig.model,
+    });
     const promptIdx = recorded.argv.indexOf('--prompt');
     assert.ok(recorded.argv[promptIdx + 1].includes(singleLineGoal));
   });
