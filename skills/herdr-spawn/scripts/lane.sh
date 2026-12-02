@@ -180,13 +180,16 @@ is_private_dir() { # <dir>
   [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -n "$(find "$d" -prune -perm 0700 -print 2>/dev/null)" ]
 }
 
-validate_board_root_path() { # <dir>
+board_root_ok() { # <dir>
   local LC_ALL=C dir=$1
-  [[ $dir =~ ^/[A-Za-z0-9._/-]+$ ]] ||
-    die "HERDR_SPAWN_BOARD_DIR must be an absolute path of letters, digits and . _ - /: $dir"
-  if [[ $dir == *"/../"* || $dir == *"/.." || $dir == "/.." ]]; then
-    die "HERDR_SPAWN_BOARD_DIR must not contain .. segments: $dir"
-  fi
+  [[ $dir =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ $dir != *"/../"* && $dir != *"/.." && $dir != "/.." ]] || return 1
+}
+
+validate_board_root_path() { # <dir>
+  local dir=$1
+  board_root_ok "$dir" ||
+    die "HERDR_SPAWN_BOARD_DIR must be an absolute path of letters, digits and . _ - / without .. segments: $dir"
 }
 
 ensure_private_dir() { # <dir> <label>
@@ -196,6 +199,29 @@ ensure_private_dir() { # <dir> <label>
     die "could not create $label $d; set HERDR_SPAWN_BOARD_DIR to an absolute directory you can write"
   is_private_dir "$d" ||
     die "$label $d is not private; it must be a real directory owned by you with mode 0700; set HERDR_SPAWN_BOARD_DIR to another directory"
+}
+
+board_event_files=()
+collect_valid_events() { # <events_dir> -> populates board_event_files
+  local dir=$1 f
+  board_event_files=()
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    jq -e 'type == "object"' "$f" >/dev/null 2>&1 || continue
+    board_event_files+=("$f")
+  done
+}
+
+_acquire_reclaim_guard() { # <reclaim-dir>
+  local reclaim=$1
+  if mkdir "$reclaim" 2>/dev/null; then
+    return 0
+  fi
+  if [ -d "$reclaim" ] && [ ! -L "$reclaim" ] && [ -n "$(find "$reclaim" -maxdepth 0 -mmin +1 -print 2>/dev/null)" ]; then
+    rmdir "$reclaim" 2>/dev/null || rm -rf "$reclaim" 2>/dev/null || true
+    mkdir "$reclaim" 2>/dev/null && return 0
+  fi
+  return 1
 }
 
 sha256_file() { # <file>
@@ -232,7 +258,7 @@ safe_ref_key() { # <ref>
 }
 
 resolve_coordinator() { # [coord_arg]
-  local coord_arg=${1:-} info addr
+  local coord_arg=${1:-} info addr of self_id
   if [ -n "$coord_arg" ]; then
     if [ "$app" = 1 ]; then
       info=$(unset HC_TERMINAL_ID; hc get "$coord_arg" --json 2>/dev/null) || info=
@@ -250,10 +276,23 @@ resolve_coordinator() { # [coord_arg]
     return 0
   fi
   if [ "$app" = 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
-    printf '%s' "$HC_TERMINAL_ID"
+    self_id=$HC_TERMINAL_ID
+    info=$(unset HC_TERMINAL_ID; hc get "$self_id" --json 2>/dev/null) || info=
+    of=$(jq -r '.labels.lane_of // empty' <<<"$info" 2>/dev/null) || of=
+    if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]]; then
+      printf '%s' "$of"
+      return 0
+    fi
+    printf '%s' "$self_id"
     return 0
   fi
   if [ "$app" = 0 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info=
+    of=$(jq -r '.result.agent.tokens.lane_of // empty' <<<"$info" 2>/dev/null) || of=
+    if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]]; then
+      printf '%s' "$of"
+      return 0
+    fi
     printf '%s' "$HERDR_PANE_ID"
     return 0
   fi
@@ -306,29 +345,24 @@ restore_tui_lane_env() { # <need_mode: 0|1>
 }
 
 print_board_events_footer() { # <coordinator>
-  local LC_ALL=C coord=$1 root coord_key coord_dir events_dir now footer f
-  local event_files=()
+  local LC_ALL=C coord=$1 root coord_key coord_dir events_dir now footer
   root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
-  [[ $root =~ ^/[A-Za-z0-9._/-]+$ ]] || return 0
-  if [[ $root == *"/../"* || $root == *"/.." || $root == "/.." ]]; then return 0; fi
+  board_root_ok "$root" || return 0
   is_private_dir "$root" || return 0
   coord_key=${coord//[!A-Za-z0-9_-]/_}
   coord_dir=$root/$coord_key
   events_dir=$coord_dir/events
   is_private_dir "$coord_dir" || return 0
   is_private_dir "$events_dir" || return 0
-  for f in "$events_dir"/*.json; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    event_files+=("$f")
-  done
-  [ "${#event_files[@]}" -gt 0 ] || return 0
+  collect_valid_events "$events_dir"
+  [ "${#board_event_files[@]}" -gt 0 ] || return 0
   now=$(date +%s)
   footer=$(jq -sr --argjson now "$now" '
     length as $n
     | ([.[] | select(.type == "dep-changed")] | length) as $dep
     | ([.[] | select((.expires_at // 0) > 0 and $now >= (.expires_at // 0))] | length) as $exp
     | if $n > 0 then "board: \($n) events (\($dep) dep-changed, \($exp) expired)" else empty end
-  ' "${event_files[@]}" 2>/dev/null) || footer=
+  ' "${board_event_files[@]}" 2>/dev/null) || footer=
   [ -z "$footer" ] || printf '%s\n' "$footer"
 }
 
@@ -374,7 +408,7 @@ cmd_post() {
       artifact-ready|resource-free) ttl=0 ;;
     esac
   else
-    [[ $ttl =~ ^[0-9]+$ ]] || die "post: --ttl must be a non-negative integer (got '$ttl')"
+    [[ $ttl =~ ^[0-9]{1,9}$ ]] || die "post: --ttl must be a non-negative integer (0..999999999, got '$ttl')"
     ttl=$((10#$ttl))
     [ "$type" != resource-lock ] || [ "$ttl" -gt 0 ] || die "post: resource-lock requires --ttl > 0"
   fi
@@ -385,21 +419,18 @@ cmd_post() {
   [ "${#summary}" -le 79 ] || die "post: summary must be at most 79 characters (got ${#summary})"
 
   [ -f "$detail_file" ] && [ -r "$detail_file" ] || die "post: detail file is not a readable regular file: $detail_file"
-  [ -s "$detail_file" ] || die "post: detail file is empty: $detail_file"
-  local size
-  size=$(wc -c <"$detail_file") || die "post: could not read detail file: $detail_file"
-  size=$(printf '%s' "$size" | tr -d '[:space:]')
-  [ "$size" -le 262144 ] || die "post: detail file is larger than 262144 bytes: $detail_file"
 
   local dedup_window=${HERDR_SPAWN_DEDUP_WINDOW:-120}
   local budget=${HERDR_SPAWN_PEER_BUDGET:-5}
-  [[ $dedup_window =~ ^[0-9]+$ ]] || die "post: HERDR_SPAWN_DEDUP_WINDOW must be a non-negative integer"
-  [[ $budget =~ ^[0-9]+$ ]] || die "post: HERDR_SPAWN_PEER_BUDGET must be a non-negative integer"
+  [[ $dedup_window =~ ^[0-9]{1,9}$ ]] || die "post: HERDR_SPAWN_DEDUP_WINDOW must be a non-negative integer (0..999999999)"
+  [[ $budget =~ ^[0-9]{1,9}$ ]] || die "post: HERDR_SPAWN_PEER_BUDGET must be a non-negative integer (0..999999999)"
   dedup_window=$((10#$dedup_window))
   budget=$((10#$budget))
 
-  local info from of
+  local info from from_id of
   if [ "$app" = 1 ]; then
+    : "${HC_TERMINAL_ID:?lane.sh post runs inside a lane: HC_TERMINAL_ID is not set}"
+    from_id=$HC_TERMINAL_ID
     info=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null) || info='{}'
     if [ -z "${LANE_COORDINATOR:-}" ]; then
       of=$(jq -r '.labels.lane_of // empty' <<<"$info" 2>/dev/null) || of=''
@@ -408,15 +439,16 @@ cmd_post() {
     : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
     from=$(jq -r '.name // empty' <<<"$info" 2>/dev/null) || from=''
     from=$(printf '%s' "$from" | tr -d '[:cntrl:]')
-    [ -n "$from" ] || from=$HC_TERMINAL_ID
+    [ -n "$from" ] || from=$from_id
   else
     restore_tui_lane_env 0
     : "${HERDR_PANE_ID:?lane.sh post runs inside a lane: HERDR_PANE_ID is not set}"
     : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
+    from_id=$HERDR_PANE_ID
     info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info='{}'
     from=$(jq -r '.result.agent.name // empty' <<<"$info" 2>/dev/null) || from=''
     from=$(printf '%s' "$from" | tr -d '[:cntrl:]')
-    [ -n "$from" ] || from=$HERDR_PANE_ID
+    [ -n "$from" ] || from=$from_id
   fi
 
   local root=${HERDR_SPAWN_BOARD_DIR:-/tmp/herdr-spawn-board-$(id -u)}
@@ -432,23 +464,32 @@ cmd_post() {
   ensure_private_dir "$payloads_dir" "the board payloads directory"
   ensure_private_dir "$locks_dir" "the board locks directory"
 
-  local id=$stamp
-  local now=${stamp%%-*}
+  local now id
+  now=$(date +%s)
+  printf -v id '%s-%06d-%05d' "$now" "$$" "$RANDOM"
   local expires_at=0
   if [ "$ttl" -gt 0 ]; then expires_at=$((now + ttl)); fi
-  local sha
-  sha=$(sha256_file "$detail_file") || die "post: could not compute sha256 for $detail_file"
-  [ -n "$sha" ] || die "post: could not compute sha256 for $detail_file"
 
-  local event_files=() f
-  for f in "$events_dir"/*.json; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    event_files+=("$f")
-  done
+  # Snapshot detail_file to a private temp copy before size/hash checks to eliminate TOCTOU.
+  local payload_path=$payloads_dir/$id.md
+  local tmp_payload=$payloads_dir/.tmp-$id.md
+  (umask 077; cp -- "$detail_file" "$tmp_payload") 2>/dev/null || die "post: could not copy detail file: $detail_file"
+  chmod 600 -- "$tmp_payload" 2>/dev/null || { rm -f "$tmp_payload"; die "post: could not restrict payload copy to mode 600"; }
 
-  if [ "${#event_files[@]}" -gt 0 ] && [ "$dedup_window" -gt 0 ]; then
-    if jq -s -e \
-      --arg from "$from" \
+  local size sha
+  size=$(wc -c <"$tmp_payload") || { rm -f "$tmp_payload"; die "post: could not read detail file: $detail_file"; }
+  size=$(printf '%s' "$size" | tr -d '[:space:]')
+  [ "$size" -gt 0 ] || { rm -f "$tmp_payload"; die "post: detail file is empty: $detail_file"; }
+  [ "$size" -le 262144 ] || { rm -f "$tmp_payload"; die "post: detail file is larger than 262144 bytes: $detail_file"; }
+  sha=$(sha256_file "$tmp_payload") || { rm -f "$tmp_payload"; die "post: could not compute sha256 for $detail_file"; }
+  [ -n "$sha" ] || { rm -f "$tmp_payload"; die "post: could not compute sha256 for $detail_file"; }
+
+  collect_valid_events "$events_dir"
+
+  if [ "${#board_event_files[@]}" -gt 0 ] && [ "$dedup_window" -gt 0 ]; then
+    local dedup_rc=0
+    jq -s -e \
+      --arg from_id "$from_id" \
       --arg to "$to" \
       --argjson has_to "$has_to" \
       --arg type "$type" \
@@ -457,89 +498,194 @@ cmd_post() {
       --argjson now "$now" \
       --argjson win "$dedup_window" \
       '(if $has_to then $to else null end) as $target
-       | any(.[]; .from == $from and .to == $target and .type == $type and .ref == $ref and .sha256 == $sha and (($now - (.ts // 0)) < $win))' \
-      "${event_files[@]}" >/dev/null 2>&1; then
+       | any(.[]; (.from_id // .from) == $from_id and .to == $target and .type == $type and .ref == $ref and .sha256 == $sha and (($now - (.ts // 0)) < $win))' \
+      "${board_event_files[@]}" >/dev/null 2>&1 || dedup_rc=$?
+    if [ "$dedup_rc" -eq 0 ]; then
+      rm -f "$tmp_payload"
       die "post: duplicate $type event for ref '$ref' within ${dedup_window}s window"
+    elif [ "$dedup_rc" -ne 1 ]; then
+      rm -f "$tmp_payload"
+      die "post: could not read board events"
     fi
   fi
 
-  local posted_count=0
-  if [ "${#event_files[@]}" -gt 0 ]; then
-    posted_count=$(jq -s --arg from "$from" '[.[] | select(.from == $from)] | length' "${event_files[@]}") || posted_count=0
-  fi
-  if [ "$posted_count" -ge "$budget" ]; then
-    die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
-  fi
-
+  local lock_key="" lock_path="" is_refresh=false posted_count=0
   if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
-    local lock_key lock_path lock_val cur cur_owner cur_exp tmp_lock holder expired_lock
     lock_key=$(safe_ref_key "$ref")
     lock_path=$locks_dir/$lock_key
+  fi
+
+  if [ "$type" = resource-lock ] && [ -L "$lock_path" ]; then
+    local pre_cur pre_owner_id
+    pre_cur=$(readlink "$lock_path" 2>/dev/null) || pre_cur=""
+    if [[ $pre_cur == *:*:* ]]; then
+      pre_owner_id=${pre_cur%%:*}
+      if [ "$pre_owner_id" = "$from_id" ]; then
+        is_refresh=true
+      fi
+    fi
+  fi
+
+  if [ "$type" != resource-free ]; then
+    if [ "${#board_event_files[@]}" -gt 0 ]; then
+      posted_count=$(jq -s --arg from_id "$from_id" \
+        '[.[] | select((.from_id // .from) == $from_id and .type != "resource-free" and (.refresh // false) != true)] | length' \
+        "${board_event_files[@]}") || { rm -f "$tmp_payload"; die "post: could not read board events"; }
+    fi
+    if [ "$is_refresh" != true ] && [ "$posted_count" -ge "$budget" ]; then
+      rm -f "$tmp_payload"
+      die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
+    fi
+  fi
+
+  local lock_created=0
+  if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
+    local lock_val cur owner_id rest owner_name cur_exp holder reclaim
+    reclaim=$locks_dir/.reclaim-$lock_key
     if [ "$type" = resource-lock ]; then
-      lock_val="${from}:${expires_at}"
-      if ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+      lock_val="${from_id}:${from}:${expires_at}"
+      if [ "$is_refresh" = false ] && ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+        lock_created=1
+      else
         if [ ! -L "$lock_path" ]; then
-          [ ! -e "$lock_path" ] || die "post: lock path $lock_path is not a symlink"
-          ln -s "$lock_val" "$lock_path" 2>/dev/null || die "post: could not claim lock for $ref"
+          if [ -e "$lock_path" ]; then
+            rm -f "$tmp_payload"
+            die "post: lock path $lock_path is not a symlink"
+          fi
+          if [ "$posted_count" -ge "$budget" ]; then
+            rm -f "$tmp_payload"
+            die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
+          fi
+          is_refresh=false
+          ln -s "$lock_val" "$lock_path" 2>/dev/null || {
+            rm -f "$tmp_payload"
+            die "post: could not claim lock for $ref"
+          }
+          lock_created=1
         else
           cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
-          cur_owner=${cur%:*}
-          cur_exp=${cur##*:}
-          if [ "$cur_owner" = "$from" ]; then
-            tmp_lock=$locks_dir/.tmp-$id
-            ln -s "$lock_val" "$tmp_lock" 2>/dev/null || die "post: could not refresh lock for $ref"
-            mv -f "$tmp_lock" "$lock_path" 2>/dev/null || { rm -f "$tmp_lock"; die "post: could not refresh lock for $ref"; }
-          elif [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
-            local reclaim=$locks_dir/.reclaim-$lock_key
-            if mkdir "$reclaim" 2>/dev/null; then
-              # Re-verify expiry inside the atomic reclaim guard so we never unlink a fresh claim.
-              cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
-              cur_exp=${cur##*:}
-              if [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
-                rm -f "$lock_path" 2>/dev/null || { rmdir "$reclaim" 2>/dev/null || true; die "post: could not clear expired lock for $ref"; }
-              fi
+          if [[ $cur == *:*:* ]]; then
+            owner_id=${cur%%:*}
+            rest=${cur#*:}
+            owner_name=${rest%:*}
+            cur_exp=${cur##*:}
+          else
+            owner_id=""
+            owner_name=$cur
+            cur_exp=""
+          fi
+          if [ "$owner_id" = "$from_id" ]; then
+            if ! _acquire_reclaim_guard "$reclaim"; then
+              rm -f "$tmp_payload"
+              die "post: resource '$ref' lock is busy; retry"
+            fi
+            cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+            if [[ $cur == *:*:* ]]; then
+              owner_id=${cur%%:*}
+              rest=${cur#*:}
+              owner_name=${rest%:*}
+            else
+              owner_id=""
+              owner_name=$cur
+            fi
+            if [ "$owner_id" != "$from_id" ]; then
               rmdir "$reclaim" 2>/dev/null || true
+              rm -f "$tmp_payload"
+              die "post: resource '$ref' is locked by ${owner_name:-another lane}"
+            fi
+            if ! rm -f "$lock_path" 2>/dev/null || ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+              rmdir "$reclaim" 2>/dev/null || true
+              rm -f "$tmp_payload"
+              die "post: could not refresh lock for $ref"
+            fi
+            rmdir "$reclaim" 2>/dev/null || true
+            is_refresh=true
+          elif [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+            if [ "$posted_count" -ge "$budget" ]; then
+              rm -f "$tmp_payload"
+              die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
+            fi
+            if ! _acquire_reclaim_guard "$reclaim"; then
+              rm -f "$tmp_payload"
+              die "post: resource '$ref' lock reclaim is busy; retry"
+            fi
+            # Re-verify expiry inside the atomic reclaim guard so we never unlink a fresh claim.
+            cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+            if [[ $cur == *:*:* ]]; then
+              cur_exp=${cur##*:}
+            else
+              cur_exp=""
+            fi
+            if [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+              if ! rm -f "$lock_path" 2>/dev/null; then
+                rmdir "$reclaim" 2>/dev/null || true
+                rm -f "$tmp_payload"
+                die "post: could not clear expired lock for $ref"
+              fi
             fi
             if ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
-              holder=$(readlink "$lock_path" 2>/dev/null) || holder="another lane"
-              die "post: resource '$ref' is locked by ${holder%:*}"
+              holder=$(readlink "$lock_path" 2>/dev/null) || holder=""
+              rmdir "$reclaim" 2>/dev/null || true
+              rm -f "$tmp_payload"
+              if [[ $holder == *:*:* ]]; then
+                rest=${holder#*:}
+                holder=${rest%:*}
+              fi
+              die "post: resource '$ref' is locked by ${holder:-another lane}"
             fi
+            rmdir "$reclaim" 2>/dev/null || true
+            is_refresh=false
+            lock_created=1
           else
-            die "post: resource '$ref' is locked by $cur_owner (expires at $cur_exp)"
+            rm -f "$tmp_payload"
+            die "post: resource '$ref' is locked by ${owner_name:-another lane} (expires at ${cur_exp:-unknown})"
           fi
         fi
       fi
     else
       if [ -L "$lock_path" ]; then
-        cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
-        cur_owner=${cur%:*}
-        cur_exp=${cur##*:}
-        expired_lock=0
-        if [[ $cur_exp =~ ^[0-9]+$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
-          expired_lock=1
+        if ! _acquire_reclaim_guard "$reclaim"; then
+          rm -f "$tmp_payload"
+          die "post: resource '$ref' lock is busy; retry"
         fi
-        if [ "$cur_owner" != "$from" ] && [ "$expired_lock" = 0 ]; then
-          die "post: resource '$ref' is locked by $cur_owner; only the owner can free an active lock"
+        if [ -L "$lock_path" ]; then
+          cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+          if [[ $cur == *:*:* ]]; then
+            owner_id=${cur%%:*}
+            rest=${cur#*:}
+            owner_name=${rest%:*}
+          else
+            owner_id=""
+            owner_name=$cur
+          fi
+          if [ "$owner_id" != "$from_id" ]; then
+            rmdir "$reclaim" 2>/dev/null || true
+            rm -f "$tmp_payload"
+            die "post: resource '$ref' is locked by ${owner_name:-another lane}; only the owner can free it"
+          fi
+          if ! rm -f "$lock_path" 2>/dev/null; then
+            rmdir "$reclaim" 2>/dev/null || true
+            rm -f "$tmp_payload"
+            die "post: could not remove lock for $ref"
+          fi
         fi
-        rm -f "$lock_path" 2>/dev/null || die "post: could not remove lock for $ref"
+        rmdir "$reclaim" 2>/dev/null || true
       elif [ -e "$lock_path" ]; then
+        rm -f "$tmp_payload"
         die "post: lock path $lock_path is not a symlink"
       fi
     fi
   fi
 
-  local payload_path=$payloads_dir/$id.md
   local event_path=$events_dir/$id.json
   local tmp_event=$events_dir/.tmp-$id.json
-  (umask 077; cp -- "$detail_file" "$payload_path") 2>/dev/null || die "post: could not copy detail file to $payload_path"
-  chmod 600 -- "$payload_path" 2>/dev/null || die "post: could not restrict payload copy to mode 600: $payload_path"
-
-  (
+  if ! (
     umask 077
     jq -nc \
       --arg id "$id" \
       --argjson ts "$now" \
       --arg from "$from" \
+      --arg from_id "$from_id" \
       --arg to "$to" \
       --argjson has_to "$has_to" \
       --arg type "$type" \
@@ -548,11 +694,30 @@ cmd_post() {
       --arg file "$payload_path" \
       --arg sha256 "$sha" \
       --argjson expires_at "$expires_at" \
-      '{id: $id, ts: $ts, from: $from, to: (if $has_to then $to else null end), type: $type, ref: $ref, summary: $summary, file: $file, sha256: $sha256, expires_at: $expires_at}' \
+      --argjson is_refresh "$is_refresh" \
+      '{id: $id, ts: $ts, from: $from, from_id: $from_id, to: (if $has_to then $to else null end), type: $type, ref: $ref, summary: $summary, file: $file, sha256: $sha256, expires_at: $expires_at}
+       + (if $is_refresh then {refresh: true} else {} end)' \
       >"$tmp_event"
-  ) || { rm -f "$tmp_event"; die "post: could not write event file"; }
-  chmod 600 -- "$tmp_event" 2>/dev/null || { rm -f "$tmp_event"; die "post: could not restrict event file to mode 600"; }
-  mv -f -- "$tmp_event" "$event_path" || { rm -f "$tmp_event"; die "post: could not publish event file"; }
+  ); then
+    rm -f "$tmp_event" "$tmp_payload"
+    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    die "post: could not write event file"
+  fi
+  if ! chmod 600 -- "$tmp_event" 2>/dev/null; then
+    rm -f "$tmp_event" "$tmp_payload"
+    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    die "post: could not restrict event file to mode 600"
+  fi
+  if ! mv -f -- "$tmp_payload" "$payload_path" 2>/dev/null; then
+    rm -f "$tmp_event" "$tmp_payload"
+    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    die "post: could not publish payload file"
+  fi
+  if ! mv -f -- "$tmp_event" "$event_path" 2>/dev/null; then
+    rm -f "$tmp_event" "$payload_path"
+    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    die "post: could not publish event file"
+  fi
 
   printf 'lane.sh: posted %s %s (%s)\n' "$type" "$id" "$payload_path"
 }
@@ -591,12 +756,8 @@ cmd_events() {
   fi
   is_private_dir "$events_dir" || die "the board events directory $events_dir is not private"
 
-  local event_files=() f
-  for f in "$events_dir"/*.json; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    event_files+=("$f")
-  done
-  if [ "${#event_files[@]}" -eq 0 ]; then
+  collect_valid_events "$events_dir"
+  if [ "${#board_event_files[@]}" -eq 0 ]; then
     echo "no events"
     return 0
   fi
@@ -609,7 +770,7 @@ cmd_events() {
     '[.[] | select(($lane == "" or .from == $lane or .to == $lane) and ($type == "" or .type == $type))
        | . + {expired: ((.expires_at // 0) > 0 and $now >= (.expires_at // 0))}]
      | sort_by([.ts, .id])
-     | .[]' "${event_files[@]}") || die "events: could not read board events"
+     | .[]' "${board_event_files[@]}") || die "events: could not read board events"
   if [ -z "$out" ]; then
     echo "no events"
   else
@@ -667,9 +828,9 @@ cmd_wait_event() {
     artifact-ready|dep-changed|resource-lock|resource-free) ;;
     *) die "wait-event: invalid event type '$wtype'" ;;
   esac
-  [[ $timeout =~ ^[0-9]+$ ]] || die "wait-event: --timeout must be a non-negative integer"
+  [[ $timeout =~ ^[0-9]{1,9}$ ]] || die "wait-event: --timeout must be a non-negative integer (0..999999999)"
   timeout=$((10#$timeout))
-  [[ $poll =~ ^[0-9]+(\.[0-9]+)?$ && $poll =~ [1-9] ]] ||
+  [[ $poll =~ ^[0-9]{1,6}(\.[0-9]{1,3})?$ && $poll =~ [1-9] ]] ||
     die "wait-event: --poll must be a positive number of seconds"
 
   local coordinator
@@ -679,9 +840,9 @@ cmd_wait_event() {
   local coord_key=${coordinator//[!A-Za-z0-9_-]/_}
   local coord_dir=$root/$coord_key
   local events_dir=$coord_dir/events
+  local locks_dir=$coord_dir/locks
   local deadline=$(( $(date +%s) + timeout ))
-  local now match f
-  local event_files=()
+  local now match lock_active wlock_key wlock_path wcur wexp
 
   while :; do
     if [ -L "$root" ] || [ -e "$root" ]; then
@@ -690,26 +851,54 @@ cmd_wait_event() {
       if [ -L "$coord_dir" ] || [ -e "$coord_dir" ]; then
         is_private_dir "$coord_dir" || die "the coordinator board directory $coord_dir is not private"
       fi
+      if [ -L "$locks_dir" ] || [ -e "$locks_dir" ]; then
+        is_private_dir "$locks_dir" || die "the board locks directory $locks_dir is not private"
+      fi
       if [ -L "$events_dir" ] || [ -e "$events_dir" ]; then
         is_private_dir "$events_dir" || die "the board events directory $events_dir is not private"
-        event_files=()
-        for f in "$events_dir"/*.json; do
-          [ -f "$f" ] && [ ! -L "$f" ] || continue
-          event_files+=("$f")
-        done
-        if [ "${#event_files[@]}" -gt 0 ]; then
+        collect_valid_events "$events_dir"
+        if [ "${#board_event_files[@]}" -gt 0 ]; then
           now=$(date +%s)
-          match=$(jq -sc \
-            --arg type "$wtype" \
-            --arg ref "$wref" \
-            --argjson now "$now" \
-            '[.[] | select(.type == $type and .ref == $ref and (((.expires_at // 0) == 0) or ($now < (.expires_at // 0))))
-               | . + {expired: false}]
-             | sort_by([.ts, .id])
-             | last // empty' "${event_files[@]}" 2>/dev/null) || match=
-          if [ -n "$match" ]; then
-            printf '%s\n' "$match"
-            return 0
+          lock_active=0
+          if [ "$wtype" = resource-free ]; then
+            wlock_key=$(safe_ref_key "$wref")
+            wlock_path=$locks_dir/$wlock_key
+            if [ -L "$wlock_path" ]; then
+              wcur=$(readlink "$wlock_path" 2>/dev/null) || wcur=""
+              wexp=${wcur##*:}
+              if ! { [[ $wexp =~ ^[0-9]{1,11}$ ]] && [ "$wexp" -gt 0 ] && [ "$now" -ge "$wexp" ]; }; then
+                lock_active=1
+              fi
+            elif [ -e "$wlock_path" ]; then
+              lock_active=1
+            fi
+          fi
+          if [ "$lock_active" = 0 ]; then
+            if [ "$wtype" = resource-free ]; then
+              match=$(jq -sc \
+                --arg ref "$wref" \
+                --argjson now "$now" \
+                '([.[] | select(.type == "resource-free" and .ref == $ref and (((.expires_at // 0) == 0) or ($now < (.expires_at // 0))))
+                   | . + {expired: false}] | sort_by([.ts, .id]) | last) as $free
+                 | ([.[] | select(.type == "resource-lock" and .ref == $ref)] | sort_by([.ts, .id]) | last) as $lock
+                 | if $free == null then empty
+                   elif $lock == null then $free
+                   elif ([$free.ts, $free.id] > [$lock.ts, $lock.id]) then $free
+                   else empty end' "${board_event_files[@]}" 2>/dev/null) || match=
+            else
+              match=$(jq -sc \
+                --arg type "$wtype" \
+                --arg ref "$wref" \
+                --argjson now "$now" \
+                '[.[] | select(.type == $type and .ref == $ref and (((.expires_at // 0) == 0) or ($now < (.expires_at // 0))))
+                   | . + {expired: false}]
+                 | sort_by([.ts, .id])
+                 | last // empty' "${board_event_files[@]}" 2>/dev/null) || match=
+            fi
+            if [ -n "$match" ]; then
+              printf '%s\n' "$match"
+              return 0
+            fi
           fi
         fi
       fi
@@ -735,29 +924,12 @@ case $cmd in
   *) die "$usage" ;;
 esac
 
-if [ "$cmd" = post ]; then
-  shift
-  cmd_post "$@"
-  exit 0
-fi
-
-if [ "$cmd" = events ]; then
-  shift
-  cmd_events "$@"
-  exit 0
-fi
-
-if [ "$cmd" = peers ]; then
-  shift
-  cmd_peers "$@"
-  exit 0
-fi
-
-if [ "$cmd" = wait-event ]; then
-  shift
-  cmd_wait_event "$@"
-  exit 0
-fi
+case $cmd in
+  post) shift; cmd_post "$@"; exit 0 ;;
+  events) shift; cmd_events "$@"; exit 0 ;;
+  peers) shift; cmd_peers "$@"; exit 0 ;;
+  wait-event) shift; cmd_wait_event "$@"; exit 0 ;;
+esac
 
 if [ "$cmd" = goal ]; then
   lane=$2

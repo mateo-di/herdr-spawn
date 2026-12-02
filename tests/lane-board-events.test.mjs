@@ -396,8 +396,8 @@ test('resource-lock and resource-free: claim, contention, owner refresh, non-own
   await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', 'claim test-db', await p(1));
   const lockPath = join(f.boardDir, 'pCoord', 'locks', 'test-db');
   const firstTarget = await readlink(lockPath);
-  assert.match(firstTarget, /^lane-a:[0-9]+$/);
-  const firstExp = Number(firstTarget.split(':')[1]);
+  assert.match(firstTarget, /^pA:lane-a:[0-9]+$/);
+  const firstExp = Number(firstTarget.split(':')[2]);
 
   // Contention by lane-b fails
   await assert.rejects(
@@ -412,26 +412,36 @@ test('resource-lock and resource-free: claim, contention, owner refresh, non-own
   );
   assert.equal(await readlink(lockPath), firstTarget);
 
-  // Owner refresh succeeds and updates expiry atomically
+  // Owner refresh succeeds and updates expiry atomically, recording refresh: true
   await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', '--ttl', '600', 'extend lease', await p(4));
   const refreshedTarget = await readlink(lockPath);
-  const refreshedExp = Number(refreshedTarget.split(':')[1]);
-  assert.ok(refreshedTarget.startsWith('lane-a:'));
+  const refreshedExp = Number(refreshedTarget.split(':')[2]);
+  assert.ok(refreshedTarget.startsWith('pA:lane-a:'));
   assert.ok(refreshedExp > firstExp, `expected ${refreshedExp} > ${firstExp}`);
 
-  // Owner frees lock, then lane-b claims it
+  // Owner frees lock, then lane-b claims it with 1s TTL
   await f.runLane(envA, 'post', 'resource-free', '--ref', 'test-db', 'release db', await p(5));
   await assert.rejects(lstat(lockPath));
   await f.runLane(envB, 'post', 'resource-lock', '--ref', 'test-db', '--ttl', '1', 'short lease', await p(6));
-  assert.match(await readlink(lockPath), /^lane-b:[0-9]+$/);
+  assert.match(await readlink(lockPath), /^pB:lane-b:[0-9]+$/);
 
-  // Wait for 1s lease to expire, then lane-a takes over
+  // Wait for 1s lease to expire: non-owner still cannot resource-free an expired lock, must reclaim via resource-lock
   await new Promise(r => setTimeout(r, 1100));
-  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', 'takeover expired', await p(7));
-  assert.match(await readlink(lockPath), /^lane-a:[0-9]+$/);
+  await assert.rejects(
+    f.runLane(envA, 'post', 'resource-free', '--ref', 'test-db', 'non-owner free expired', await p(7)),
+    /locked by lane-b; only the owner can free it/,
+  );
+  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', 'takeover expired', await p(8));
+  assert.match(await readlink(lockPath), /^pA:lane-a:[0-9]+$/);
+
+  // resource-lock --ttl 0 is rejected
+  await assert.rejects(
+    f.runLane(envA, 'post', 'resource-lock', '--ref', 'zero-ttl-db', '--ttl', '0', 'bad zero ttl', await p(9)),
+    /resource-lock requires --ttl > 0/,
+  );
 
   // Ref with slash/colon is sanitized safely inside locks/ without subdirectories
-  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'staging/slot:1', 'claim slot', await p(8));
+  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'staging/slot:1', 'claim slot', await p(10));
   const lockEntries = await readdir(join(f.boardDir, 'pCoord', 'locks'));
   assert.ok(lockEntries.some(e => e.startsWith('k_staging_slot_1_')), lockEntries.join(', '));
 });
@@ -523,4 +533,157 @@ test('events filtering, peers listing, wait-event (existing, async, timeout), an
   assert.doesNotMatch(callsLog, /^herdr agent prompt\b/m);
   assert.doesNotMatch(callsLog, /^hc label\b/m);
   assert.doesNotMatch(callsLog, /^herdr pane report-metadata\b/m);
+});
+
+test('budget exhaustion still allows owner lock refresh and resource-free while blocking a 6th artifact-ready', async t => {
+  const f = await makeFixture(t);
+  const p = (n) => f.writePayload(`ex-${n}.md`, `exhaust ${n}\n`);
+
+  // Post 1 lock + 4 artifact-ready = 5 budgeted posts
+  await f.runLane(f.tuiLaneA, 'post', 'resource-lock', '--ref', 'shared-db', 'claim db', await p(1));
+  for (let i = 2; i <= 5; i++) {
+    await f.runLane(f.tuiLaneA, 'post', 'artifact-ready', '--ref', `art-${i}`, `artifact ${i}`, await p(i));
+  }
+
+  // 6th artifact-ready is blocked by budget
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'post', 'artifact-ready', '--ref', 'art-6', 'artifact 6', await p(6)),
+    /budget reached.*lane\.sh escalate/,
+  );
+
+  // Owner lock refresh succeeds despite exhausted budget and records refresh: true + from_id
+  await f.runLane(f.tuiLaneA, 'post', 'resource-lock', '--ref', 'shared-db', '--ttl', '300', 'refresh db', await p(7));
+  const evsAfterRefresh = (await f.runLane(f.tuiCoord, 'events', '--type', 'resource-lock')).stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(evsAfterRefresh.length, 2);
+  assert.equal(evsAfterRefresh[0].from_id, 'pA');
+  assert.equal(evsAfterRefresh[0].refresh, undefined);
+  assert.equal(evsAfterRefresh[1].from_id, 'pA');
+  assert.equal(evsAfterRefresh[1].refresh, true);
+
+  // Owner resource-free succeeds despite exhausted budget
+  await f.runLane(f.tuiLaneA, 'post', 'resource-free', '--ref', 'shared-db', 'free db', await p(8));
+  await assert.rejects(lstat(join(f.boardDir, 'pCoord', 'locks', 'shared-db')));
+
+  // 6th artifact-ready is STILL blocked (refresh + resource-free did not reset or inflate budget)
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'post', 'artifact-ready', '--ref', 'art-6b', 'artifact 6b', await p(9)),
+    /budget reached \(5\/5 for lane-a\).*lane\.sh escalate/,
+  );
+});
+
+test('corrupt JSON in events/ does not bypass budget/dedup or crash events/wait-event/board', async t => {
+  const f = await makeFixture(t);
+  const envA = { ...f.tuiLaneA, HERDR_SPAWN_PEER_BUDGET: '2' };
+  const p1 = await f.writePayload('c1.md', 'content 1\n');
+  const p2 = await f.writePayload('c2.md', 'content 2\n');
+  const p3 = await f.writePayload('c3.md', 'content 3\n');
+
+  await f.runLane(envA, 'post', 'artifact-ready', '--ref', 'r1', 'first', p1);
+
+  // Inject a corrupt .json file into events/
+  const eventsDir = join(f.boardDir, 'pCoord', 'events');
+  const corruptPath = join(eventsDir, '9999999999-corrupt.json');
+  await writeFile(corruptPath, '{not valid json', { mode: 0o600 });
+
+  // Dedup still rejects duplicate of r1
+  await assert.rejects(
+    f.runLane(envA, 'post', 'artifact-ready', '--ref', 'r1', 'dup', p1),
+    /duplicate/,
+  );
+
+  // Second valid post succeeds, third hits budget 2/2 (not bypassed by corrupt JSON)
+  await f.runLane(envA, 'post', 'artifact-ready', '--ref', 'r2', 'second', p2);
+  await assert.rejects(
+    f.runLane(envA, 'post', 'artifact-ready', '--ref', 'r3', 'third', p3),
+    /budget reached \(2\/2/,
+  );
+
+  // events, wait-event, and board all skip the corrupt file cleanly
+  const evLines = (await f.runLane(f.tuiCoord, 'events')).stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(evLines.length, 2);
+  const waited = await f.runLane(f.tuiLaneB, 'wait-event', '--type', 'artifact-ready', '--ref', 'r2', '--timeout', '1', '--poll', '0.1');
+  assert.equal(JSON.parse(waited.stdout.trim()).ref, 'r2');
+  const boardOut = (await f.runLane(f.tuiCoord, 'board')).stdout;
+  assert.match(boardOut, /\nboard: 2 events \(0 dep-changed, 0 expired\)\n$/);
+});
+
+test('resolve_coordinator resolves lane_of when LANE_COORDINATOR is unset and resolves App --coordinator by name', async t => {
+  const f = await makeFixture(t);
+  const p1 = await f.writePayload('rc1.md', 'tui payload\n');
+  const p2 = await f.writePayload('rc2.md', 'app payload\n');
+
+  await f.runLane(f.tuiLaneA, 'post', 'artifact-ready', '--ref', 'tui-ref', 'tui ready', p1);
+  await f.runLane(f.appLaneA, 'post', 'artifact-ready', '--ref', 'app-ref', 'app ready', p2);
+
+  // TUI lane with LANE_COORDINATOR unset resolves lane_of (pCoord) for events and wait-event
+  const tuiUnset = { ...f.tuiLaneB };
+  delete tuiUnset.LANE_COORDINATOR;
+  const tuiEvs = (await f.runLane(tuiUnset, 'events')).stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(tuiEvs.length, 1);
+  assert.equal(tuiEvs[0].ref, 'tui-ref');
+  const tuiWait = await f.runLane(tuiUnset, 'wait-event', '--type', 'artifact-ready', '--ref', 'tui-ref', '--timeout', '1', '--poll', '0.1');
+  assert.equal(JSON.parse(tuiWait.stdout.trim()).ref, 'tui-ref');
+
+  // App lane with LANE_COORDINATOR unset resolves lane_of (tCoord) for events and wait-event
+  const appUnset = { ...f.appLaneB };
+  delete appUnset.LANE_COORDINATOR;
+  const appEvs = (await f.runLane(appUnset, 'events')).stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(appEvs.length, 1);
+  assert.equal(appEvs[0].ref, 'app-ref');
+  const appWait = await f.runLane(appUnset, 'wait-event', '--type', 'artifact-ready', '--ref', 'app-ref', '--timeout', '1', '--poll', '0.1');
+  assert.equal(JSON.parse(appWait.stdout.trim()).ref, 'app-ref');
+
+  // App --coordinator by terminal display name ("coord") resolves to tCoord
+  const appByName = (await f.runLane(f.appCoord, 'events', '--coordinator', 'coord')).stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(appByName.length, 1);
+  assert.equal(appByName[0].ref, 'app-ref');
+  assert.equal(appByName[0].from_id, 'tA');
+});
+
+test('wait-event --type resource-free ignores stale free events when resource is re-locked', async t => {
+  const f = await makeFixture(t);
+  const envA = { ...f.tuiLaneA, HERDR_SPAWN_PEER_BUDGET: '20' };
+  const envB = { ...f.tuiLaneB, HERDR_SPAWN_PEER_BUDGET: '20' };
+  const p = (n) => f.writePayload(`rf-${n}.md`, `rf ${n}\n`);
+
+  // Lock -> free -> re-lock by lane-b
+  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'port-5432', 'claim 1', await p(1));
+  await f.runLane(envA, 'post', 'resource-free', '--ref', 'port-5432', 'free 1', await p(2));
+  await f.runLane(envB, 'post', 'resource-lock', '--ref', 'port-5432', 'claim 2', await p(3));
+
+  // wait-event --type resource-free MUST NOT match the stale "free 1" while re-locked
+  await assert.rejects(
+    f.runLane(envA, 'wait-event', '--type', 'resource-free', '--ref', 'port-5432', '--timeout', '0', '--poll', '0.1'),
+    /timed out/,
+  );
+
+  // Wait 1s so new free event has a strictly later ts, then lane-b frees it -> wait-event matches "free 2"
+  await new Promise(r => setTimeout(r, 1100));
+  await f.runLane(envB, 'post', 'resource-free', '--ref', 'port-5432', 'free 2', await p(4));
+  const matched = JSON.parse((await f.runLane(envA, 'wait-event', '--type', 'resource-free', '--ref', 'port-5432', '--timeout', '1', '--poll', '0.1')).stdout.trim());
+  assert.equal(matched.summary, 'free 2');
+  assert.equal(matched.from_id, 'pB');
+});
+
+test('numeric overflow strings are rejected for --ttl, --timeout, dedup window, and peer budget', async t => {
+  const f = await makeFixture(t);
+  const payload = await f.writePayload('ov.md', 'overflow test\n');
+  const huge = '99999999999999999999';
+
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'post', 'dep-changed', '--ref', 'r1', '--ttl', huge, 'summary', payload),
+    /--ttl must be/,
+  );
+  await assert.rejects(
+    f.runLane({ ...f.tuiLaneA, HERDR_SPAWN_DEDUP_WINDOW: huge }, 'post', 'artifact-ready', '--ref', 'r1', 'summary', payload),
+    /HERDR_SPAWN_DEDUP_WINDOW must be/,
+  );
+  await assert.rejects(
+    f.runLane({ ...f.tuiLaneA, HERDR_SPAWN_PEER_BUDGET: huge }, 'post', 'artifact-ready', '--ref', 'r1', 'summary', payload),
+    /HERDR_SPAWN_PEER_BUDGET must be/,
+  );
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'wait-event', '--type', 'artifact-ready', '--ref', 'r1', '--timeout', huge, '--poll', '0.1'),
+    /--timeout must be/,
+  );
 });
