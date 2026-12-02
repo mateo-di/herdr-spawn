@@ -169,6 +169,83 @@ note() {
   printf '%s' "$t"
 }
 
+# Verifies from Claude Code's own transcript that /goal took for this lane's objective and brief.
+claude_goal_verified() { # <manifest> <goal-id> <info-json>
+  local manifest=$1 ref=$2 info=$3 projects_dir brief session_id workdir claude_cwd pdir f prev dup
+  local -a candidates=() seen=()
+  projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
+  [ -d "$projects_dir" ] || return 1
+  brief=${manifest%/*}/brief.md
+  if [ "$app" = 1 ]; then
+    session_id=$(jq -r '.labels["claude.session"] // empty' <<<"$info" 2>/dev/null) || session_id=
+    claude_cwd=$(jq -r '.labels["claude.cwd"] // empty' <<<"$info" 2>/dev/null) || claude_cwd=
+  else
+    session_id=$(jq -r '(.result.agent.agent_session.value // .result.pane.agent_session.value) // empty' <<<"$info" 2>/dev/null) || session_id=
+    claude_cwd=
+    if [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
+      session_id=$(jq -r '.agent_session // empty' "${manifest%/*}/lane.json" 2>/dev/null) || session_id=
+    fi
+  fi
+  if [[ $session_id =~ ^[A-Za-z0-9._-]+$ ]]; then
+    for f in "$projects_dir"/*/"$session_id.jsonl"; do
+      [ -f "$f" ] && [ -r "$f" ] || continue
+      candidates+=("$f")
+    done
+  fi
+  workdir=$(jq -r '.workdir // empty' "$manifest" 2>/dev/null) || workdir=
+  for pdir in "$workdir" "$claude_cwd"; do
+    [ -n "$pdir" ] || continue
+    # shellcheck disable=SC2016 # $d is a jq variable, not a shell variable.
+    pdir=$(jq -rn --arg d "$pdir" '$d | gsub("[^A-Za-z0-9-]"; "-")')
+    [ -d "$projects_dir/$pdir" ] || continue
+    for f in "$projects_dir/$pdir"/*.jsonl; do
+      [ -f "$f" ] && [ -r "$f" ] || continue
+      candidates+=("$f")
+    done
+  done
+  [ "${#candidates[@]}" -gt 0 ] || return 1
+  for f in "${candidates[@]}"; do
+    dup=0
+    for prev in ${seen[@]+"${seen[@]}"}; do
+      if [ "$prev" = "$f" ]; then dup=1; break; fi
+    done
+    [ "$dup" = 0 ] || continue
+    seen+=("$f")
+    if ! grep -Fq '"goal_status"' "$f" 2>/dev/null || ! grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null; then
+      continue
+    fi
+    # shellcheck disable=SC2016 # jq variables, not shell variables.
+    if jq -nRe --slurpfile m "$manifest" --arg ref "$ref" --arg brief "$brief" '
+      def trim_ws: sub("^[ \t\r\n]+"; "") | sub("[ \t\r\n]+$"; "");
+      def matches($c; $obj; $brief; $suffix):
+        if $c == ($obj + " (brief: " + $brief + ")") then true
+        elif ($c | endswith($suffix + ")")) then
+          ($c | rindex(" (brief: ")) as $idx
+          | if $idx == null then false
+            else
+              ($c[0:$idx]) as $o
+              | ($c[($idx + 10):-1]) as $b
+              | ($b == $brief or ($b | endswith("/" + $suffix)) or $b == $suffix)
+              and ($o == $obj or ($o | trim_ws) == ($obj | trim_ws))
+            end
+        else false end;
+      ($m[0].objective) as $obj
+      | ("goals/" + $ref + "/brief.md") as $suffix
+      | any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
+          .type == "attachment"
+          and (.isSidechain != true)
+          and (.attachment | type == "object"
+            and .type == "goal_status"
+            and .sentinel == true
+            and (.condition | type) == "string"
+            and matches(.condition; $obj; $brief; $suffix)))
+    ' "$f" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 case $cmd in
   done|escalate|milestone)
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
@@ -199,12 +276,19 @@ if [ "$cmd" = goal ]; then
   [[ "$ref" =~ ^g\.[[:alnum:]]{12}$ ]] || die "invalid goal manifest reference on $lane"
   manifest=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn/goals/$ref/goal.json
   [ -r "$manifest" ] || die "goal manifest $ref is not readable for $lane"
+  claude_verified=0
+  if jq -e --argjson meta "$metadata" \
+    'select(.goal_id == $meta.goal_id and .goal_mode == $meta.goal_mode and (.objective | type) == "string" and .agent == "claude" and .goal_mode != "managed")' \
+    "$manifest" >/dev/null 2>&1 && claude_goal_verified "$manifest" "$ref" "$info"; then
+    claude_verified=1
+  fi
   # Startup status only outranks the initial "working" state, not a lane's own report.
-  jq -e --argjson meta "$metadata" '
+  jq -e --argjson meta "$metadata" --argjson claude_verified "$claude_verified" '
     select(.goal_id == $meta.goal_id and .goal_mode == $meta.goal_mode and (.objective | type) == "string")
     | .goal_startup = ($meta.goal_startup // "unknown")
     | .goal_verification = (if .goal_mode == "managed" then "not_applicable"
         elif .goal_mode == "native" and .agent == "codex" and .goal_startup == "ready" then "verified"
+        elif .agent == "claude" and $claude_verified == 1 then "verified"
         else "unverified" end)
     | .goal_status = (if $meta.lane_state == "done" or $meta.lane_state == "escalated" then $meta.lane_state
         elif (.goal_startup == "pending" or .goal_startup == "failed" or .goal_startup == "blocked")
@@ -309,7 +393,17 @@ if [ "$cmd" = board ]; then
       [.[] | (.labels | if type == "object" then . else {} end) as $l
         | (.status | if type == "object" then . else {} end) as $st
         | select(($l.lane_of | s) == $c)
-        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s)}]' <<<"$gets")
+        | ((.argv | type) == "array" and (.argv | length) > 1
+            and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
+            and .foreground.argv == [.argv[0]]) as $plain_shell
+        | ((.title | type) == "string" and (.title == "OpenCode" or (.title | startswith("OC | ")))) as $oc_title
+        | ((.foreground | type) == "object"
+            and (((.foreground.name // "") == "opencode")
+              or ((.foreground.argv | type) == "array" and (.argv | type) == "array"
+                  and (.argv | length) > 1 and .foreground.argv == .argv))) as $oc_fg
+        | ((.state == "live") and ($plain_shell | not)
+            and ($oc_title or ($l.goal_mode == "managed" and $oc_fg) or ((.foreground.name? // "") == "opencode"))) as $oc_live
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), oc_live:$oc_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
 
@@ -331,11 +425,11 @@ if [ "$cmd" = board ]; then
       | ($base | split("-")[0] // "") as $e
       | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end);
     map(
-      (epoch_of(.lane_report)) as $epoch
+      (epoch_of(.lane_report) // .created_at) as $epoch
       | (if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
          elif .lane_state == "escalated" then "needs-coordinator"
          elif .goal_startup == "pending" then "starting"
-         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null)) then "exited"
+         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.oc_live != true))) then "exited"
          elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
          elif .lane_state == "working" then "working"
          elif .lane_state == "done" then "done"

@@ -664,20 +664,63 @@ prepare_launch() {
 
 # Sets status to "<app> <state>" once the child runs in terminal $1, and inspect to the command that reads it.
 wait_for_hc_agent() {
-  local term=$1
+  local term=$1 term_json oc_state ready_polls=0 exited=0
   inspect="hc read $term --lines 40"
   status=
   for _ in $(seq 120); do
     if startup_ready "terminal $term" "$inspect"; then
-      status=$(hc get "$term" --json | jq -r --arg want "$want_app" \
-        'select(.status.app and ($want == "" or (.status.app | ascii_downcase) == $want)) | "\(.status.app) \(.status.state)"') || true
-      if [ -n "$status" ] && startup_ready "terminal $term" "$inspect"; then break; fi
+      term_json=$(hc get "$term" --json 2>/dev/null) || term_json=
+      if [ -n "$term_json" ]; then
+        status=$(jq -r --arg want "$want_app" \
+          'select(.status.app and ($want == "" or (.status.app | ascii_downcase) == $want)) | "\(.status.app) \(.status.state)"' \
+          <<<"$term_json" 2>/dev/null) || status=
+        if [ -n "$status" ] && startup_ready "terminal $term" "$inspect"; then break; fi
+        # OpenCode does not emit OSC 7501 status reports to hc, so fall back to terminal state once startup is marked.
+        if [ "$agent" = opencode ] && [ -z "$want_app" ]; then
+          # shellcheck disable=SC2016 # jq variables, not shell variables.
+          oc_state=$(jq -r '
+            ((.argv | type) == "array" and (.argv | length) > 1
+              and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
+              and .foreground.argv == [.argv[0]]) as $plain_shell
+            | if (.state != null and .state != "live") or $plain_shell then "exited"
+              elif (.state == "live") and (.title | type) == "string"
+                and (.title == "OpenCode" or (.title | startswith("OC | "))) then "title"
+              elif (.state == "live") and (.foreground | type) == "object"
+                and (((.foreground.name // "") == "opencode")
+                  or ((.foreground.argv | type) == "array" and (.argv | type) == "array"
+                      and (.argv | length) > 1 and .foreground.argv == .argv)) then "running"
+              else "" end
+          ' <<<"$term_json" 2>/dev/null) || oc_state=
+          case $oc_state in
+            exited) exited=1; break ;;
+            title)
+              if startup_ready "terminal $term" "$inspect"; then
+                status="opencode unknown"
+                break
+              fi
+              ;;
+            running)
+              if [ -n "$startup_dir" ]; then
+                ready_polls=$((ready_polls + 1))
+                if [ "$ready_polls" -ge 6 ] && startup_ready "terminal $term" "$inspect"; then
+                  status="opencode unknown"
+                  break
+                fi
+              fi
+              ;;
+          esac
+        fi
+      fi
     fi
     sleep 0.5
   done
   startup_ready "terminal $term" "$inspect" ||
     die "no $startup_kind confirmation in terminal $term after 60s, left open; inspect with: $inspect"
-  [ -n "$status" ] || die "no agent detected in terminal $term after 60s, left open; inspect with: $inspect"
+  if [ -n "$status" ]; then return 0; fi
+  if [ "$exited" = 1 ]; then
+    die "no agent detected in terminal $term (process exited), left open; inspect with: $inspect"
+  fi
+  die "no agent detected in terminal $term after 60s, left open; inspect with: $inspect"
 }
 
 # The Herdr app (herdr-core, `hc`) sets HC_TERMINAL_ID instead of HERDR_ENV. The child launches through hc run

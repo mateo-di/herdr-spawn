@@ -41,7 +41,7 @@ Classify each pane according to its own work, not the root's:
 
 Default classes are `complex` for root drivers and `simple` for units/subtasks. `--model <id>` overrides the class, and `--model default` leaves the harness or wrapper in charge. Ordinary launches with no routing flags are unchanged. Tier overrides use `model:<agent>:<small|standard|strong|frontier> <id>`; `exceptional` and `fact-check` both use `frontier`. See the README for default IDs and tips for pinning Sonnet 5.5 or Opus 5.5 rather than relying on host-dependent aliases. Older Claude wrappers that choose their own model from `LANE_MODE` can keep doing so for implicit classes. To use explicit routing, remove the override or replace the entire baked-in `--model …` pair with `{modelarg}`; use `{model}` if a wrapper wants just the quoted value.
 
-The built-in Codex lane verifies native goal startup before reporting success. A `lane:codex` override replaces that check and is responsible for activating the goal; a positional `/goal …` is ordinary Codex prompt text. OpenCode uses a managed goal through the composed brief and lane protocol, not a native goal.
+The built-in Codex lane verifies native goal startup before reporting success. A `lane:codex` override replaces that check and is responsible for activating the goal; a positional `/goal …` is ordinary Codex prompt text. For a Claude lane (built-in or custom `lane:claude`), `scripts/lane.sh goal <lane>` verifies at read time that the lane's own transcript recorded the `goal_status` sentinel for its objective, reporting `goal_verification: "verified"` when it did and `"unverified"` otherwise. OpenCode uses a managed goal through the composed brief and lane protocol, not a native goal.
 
 ## Handing over work in progress
 
