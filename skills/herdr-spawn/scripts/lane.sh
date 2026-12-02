@@ -169,10 +169,24 @@ note() {
   printf '%s' "$t"
 }
 
+_claude_transcript_has_goal() { # <transcript-file> <goal-id>
+  local f=$1 ref=$2
+  [ -f "$f" ] && [ -r "$f" ] || return 1
+  grep -Fq '"goal_status"' "$f" 2>/dev/null || return 1
+  grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null || return 1
+  # shellcheck disable=SC2016 # $needle is a jq variable, not a shell variable.
+  jq -nRe --arg needle "goals/$ref/brief.md" '
+    any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
+      .type == "attachment" and .isSidechain != true
+      and (.attachment | type == "object" and .type == "goal_status" and .sentinel == true
+        and (.condition | type) == "string" and (.condition | contains($needle))))
+  ' "$f" >/dev/null 2>&1
+}
+
 # Verifies from Claude Code's own transcript that /goal took for this lane's brief.
 claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
   local manifest=$1 ref=$2 session_id=${3:-} claude_cwd=${4:-} projects_dir workdir pdir f prev dup
-  local -a candidates=() seen=()
+  local -a seen=()
   projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
   [ -d "$projects_dir" ] || return 1
   if [ "$app" = 0 ] && [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
@@ -181,10 +195,12 @@ claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
   if [[ $session_id =~ ^[A-Za-z0-9._-]+$ ]]; then
     for f in "$projects_dir"/*/"$session_id.jsonl"; do
       [ -f "$f" ] && [ -r "$f" ] || continue
-      candidates+=("$f")
+      _claude_transcript_has_goal "$f" "$ref" && return 0
+      seen+=("$f")
     done
   fi
   workdir=$(jq -r '.workdir // empty' "$manifest" 2>/dev/null) || workdir=
+  if [ "$claude_cwd" = "$workdir" ]; then claude_cwd=; fi
   for pdir in "$workdir" "$claude_cwd"; do
     [ -n "$pdir" ] || continue
     # shellcheck disable=SC2016 # $d is a jq variable, not a shell variable.
@@ -192,29 +208,14 @@ claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
     [ -d "$projects_dir/$pdir" ] || continue
     for f in "$projects_dir/$pdir"/*.jsonl; do
       [ -f "$f" ] && [ -r "$f" ] || continue
-      candidates+=("$f")
+      dup=0
+      for prev in ${seen[@]+"${seen[@]}"}; do
+        if [ "$prev" = "$f" ]; then dup=1; break; fi
+      done
+      [ "$dup" = 0 ] || continue
+      seen+=("$f")
+      _claude_transcript_has_goal "$f" "$ref" && return 0
     done
-  done
-  [ "${#candidates[@]}" -gt 0 ] || return 1
-  for f in "${candidates[@]}"; do
-    dup=0
-    for prev in ${seen[@]+"${seen[@]}"}; do
-      if [ "$prev" = "$f" ]; then dup=1; break; fi
-    done
-    [ "$dup" = 0 ] || continue
-    seen+=("$f")
-    if ! grep -Fq '"goal_status"' "$f" 2>/dev/null || ! grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null; then
-      continue
-    fi
-    # shellcheck disable=SC2016 # $suffix is a jq variable, not a shell variable.
-    if jq -nRe --arg suffix "goals/$ref/brief.md)" '
-      any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
-        .type == "attachment" and .isSidechain != true
-        and (.attachment | type == "object" and .type == "goal_status" and .sentinel == true
-          and (.condition | type) == "string" and (.condition | endswith($suffix))))
-    ' "$f" >/dev/null 2>&1; then
-      return 0
-    fi
   done
   return 1
 }
