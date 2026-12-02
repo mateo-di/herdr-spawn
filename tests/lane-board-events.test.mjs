@@ -419,20 +419,26 @@ test('resource-lock and resource-free: claim, contention, owner refresh, non-own
   assert.ok(refreshedTarget.startsWith('pA:lane-a:'));
   assert.ok(refreshedExp > firstExp, `expected ${refreshedExp} > ${firstExp}`);
 
-  // Owner frees lock, then lane-b claims it with 1s TTL
+  // Owner frees lock, then freeing an already-unlocked ref fails with /not locked/
   await f.runLane(envA, 'post', 'resource-free', '--ref', 'test-db', 'release db', await p(5));
   await assert.rejects(lstat(lockPath));
+  await assert.rejects(
+    f.runLane(envA, 'post', 'resource-free', '--ref', 'test-db', 'double free', await p('5b')),
+    /not locked/,
+  );
+
+  // lane-b claims lock with 1s TTL; after expiry, lane-a takes over via resource-lock
   await f.runLane(envB, 'post', 'resource-lock', '--ref', 'test-db', '--ttl', '1', 'short lease', await p(6));
   assert.match(await readlink(lockPath), /^pB:lane-b:[0-9]+$/);
-
-  // Wait for 1s lease to expire: non-owner still cannot resource-free an expired lock, must reclaim via resource-lock
   await new Promise(r => setTimeout(r, 1100));
-  await assert.rejects(
-    f.runLane(envA, 'post', 'resource-free', '--ref', 'test-db', 'non-owner free expired', await p(7)),
-    /locked by lane-b; only the owner can free it/,
-  );
-  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', 'takeover expired', await p(8));
+  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'test-db', 'takeover expired', await p(7));
   assert.match(await readlink(lockPath), /^pA:lane-a:[0-9]+$/);
+
+  // Non-owner freeing an expired lock succeeds when under budget and counts against budget
+  await f.runLane(envA, 'post', 'resource-lock', '--ref', 'exp-free-db', '--ttl', '1', 'short lease 2', await p(8));
+  await new Promise(r => setTimeout(r, 1100));
+  await f.runLane(envB, 'post', 'resource-free', '--ref', 'exp-free-db', 'free expired as non-owner', await p('8b'));
+  await assert.rejects(lstat(join(f.boardDir, 'pCoord', 'locks', 'exp-free-db')));
 
   // resource-lock --ttl 0 is rejected
   await assert.rejects(
@@ -564,10 +570,40 @@ test('budget exhaustion still allows owner lock refresh and resource-free while 
   await f.runLane(f.tuiLaneA, 'post', 'resource-free', '--ref', 'shared-db', 'free db', await p(8));
   await assert.rejects(lstat(join(f.boardDir, 'pCoord', 'locks', 'shared-db')));
 
-  // 6th artifact-ready is STILL blocked (refresh + resource-free did not reset or inflate budget)
+  // Unlocked resource-free is rejected even if owner had a lock before (closes budget bypass)
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'post', 'resource-free', '--ref', 'shared-db', 'free unlocked', await p('8b')),
+    /not locked/,
+  );
+
+  // 6th artifact-ready is STILL blocked (refresh + owner resource-free did not reset or inflate budget)
   await assert.rejects(
     f.runLane(f.tuiLaneA, 'post', 'artifact-ready', '--ref', 'art-6b', 'artifact 6b', await p(9)),
     /budget reached \(5\/5 for lane-a\).*lane\.sh escalate/,
+  );
+
+  // Non-owner freeing an expired lock is charged against budget: fails when budget is exhausted, succeeds when under budget
+  await f.runLane(f.tuiLaneB, 'post', 'resource-lock', '--ref', 'b-exp-db', '--ttl', '1', 'b short lock', await p(10));
+  await new Promise(r => setTimeout(r, 1100));
+  // lane-a is at 5/5 budget -> cannot free lane-b's expired lock
+  await assert.rejects(
+    f.runLane(f.tuiLaneA, 'post', 'resource-free', '--ref', 'b-exp-db', 'non-owner expired over budget', await p(11)),
+    /budget reached \(5\/5 for lane-a\).*lane\.sh escalate/,
+  );
+  // Lock is still intact; lane-b (owner) can still free its own expired lock even if lane-b's budget is 1/1
+  await f.runLane({ ...f.tuiLaneB, HERDR_SPAWN_PEER_BUDGET: '1' }, 'post', 'resource-free', '--ref', 'b-exp-db', 'owner free expired over budget', await p(12));
+  await assert.rejects(lstat(join(f.boardDir, 'pCoord', 'locks', 'b-exp-db')));
+
+  // And when non-owner IS under budget, freeing an expired lock succeeds and consumes 1 budget slot
+  await f.runLane({ ...f.tuiLaneA, HERDR_SPAWN_PEER_BUDGET: '6' }, 'post', 'resource-lock', '--ref', 'a-exp-db', '--ttl', '1', 'a short lock', await p(13));
+  await new Promise(r => setTimeout(r, 1100));
+  const laneBTwo = { ...f.tuiLaneB, HERDR_SPAWN_PEER_BUDGET: '2' }; // lane-b currently has 1 budgeted post (b-exp-db lock; owner free didn't count)
+  await f.runLane(laneBTwo, 'post', 'resource-free', '--ref', 'a-exp-db', 'non-owner expired under budget', await p(14));
+  await assert.rejects(lstat(join(f.boardDir, 'pCoord', 'locks', 'a-exp-db')));
+  // That non-owner expired free consumed lane-b's 2nd budget slot, so a 3rd post is now rejected
+  await assert.rejects(
+    f.runLane(laneBTwo, 'post', 'artifact-ready', '--ref', 'b-after', 'over budget now', await p(15)),
+    /budget reached \(2\/2 for lane-b\).*lane\.sh escalate/,
   );
 });
 

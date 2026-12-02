@@ -224,6 +224,31 @@ _acquire_reclaim_guard() { # <reclaim-dir>
   return 1
 }
 
+_post_tmp_payload=""
+_post_tmp_event=""
+_post_tmp_lock=""
+_post_cleanup() {
+  [ -z "$_post_tmp_payload" ] || rm -f "$_post_tmp_payload" 2>/dev/null || true
+  [ -z "$_post_tmp_event" ] || rm -f "$_post_tmp_event" 2>/dev/null || true
+  [ -z "$_post_tmp_lock" ] || rm -f "$_post_tmp_lock" 2>/dev/null || true
+}
+
+_rollback_lock() { # <lock_path> <lock_created> <lock_prev_val> <locks_dir> <id>
+  local lp=$1 created=$2 prev=$3 ldir=$4 lid=$5 tmp_rb
+  if [ "$created" = 1 ]; then
+    rm -f "$lp" 2>/dev/null || true
+  elif [ -n "$prev" ]; then
+    if [ -L "$lp" ]; then
+      tmp_rb=$ldir/.tmp-rb-$lid
+      if ln -s "$prev" "$tmp_rb" 2>/dev/null; then
+        mv -f "$tmp_rb" "$lp" 2>/dev/null || rm -f "$tmp_rb" 2>/dev/null || true
+      fi
+    else
+      ln -s "$prev" "$lp" 2>/dev/null || true
+    fi
+  fi
+}
+
 sha256_file() { # <file>
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -- "$1" | awk '{print $1}'
@@ -473,16 +498,23 @@ cmd_post() {
   # Snapshot detail_file to a private temp copy before size/hash checks to eliminate TOCTOU.
   local payload_path=$payloads_dir/$id.md
   local tmp_payload=$payloads_dir/.tmp-$id.md
+  local event_path=$events_dir/$id.json
+  local tmp_event=$events_dir/.tmp-$id.json
+  _post_tmp_payload=$tmp_payload
+  _post_tmp_event=$tmp_event
+  _post_tmp_lock=""
+  trap '_post_cleanup' EXIT
+
   (umask 077; cp -- "$detail_file" "$tmp_payload") 2>/dev/null || die "post: could not copy detail file: $detail_file"
-  chmod 600 -- "$tmp_payload" 2>/dev/null || { rm -f "$tmp_payload"; die "post: could not restrict payload copy to mode 600"; }
+  chmod 600 -- "$tmp_payload" 2>/dev/null || die "post: could not restrict payload copy to mode 600"
 
   local size sha
-  size=$(wc -c <"$tmp_payload") || { rm -f "$tmp_payload"; die "post: could not read detail file: $detail_file"; }
+  size=$(wc -c <"$tmp_payload") || die "post: could not read detail file: $detail_file"
   size=$(printf '%s' "$size" | tr -d '[:space:]')
-  [ "$size" -gt 0 ] || { rm -f "$tmp_payload"; die "post: detail file is empty: $detail_file"; }
-  [ "$size" -le 262144 ] || { rm -f "$tmp_payload"; die "post: detail file is larger than 262144 bytes: $detail_file"; }
-  sha=$(sha256_file "$tmp_payload") || { rm -f "$tmp_payload"; die "post: could not compute sha256 for $detail_file"; }
-  [ -n "$sha" ] || { rm -f "$tmp_payload"; die "post: could not compute sha256 for $detail_file"; }
+  [ "$size" -gt 0 ] || die "post: detail file is empty: $detail_file"
+  [ "$size" -le 262144 ] || die "post: detail file is larger than 262144 bytes: $detail_file"
+  sha=$(sha256_file "$tmp_payload") || die "post: could not compute sha256 for $detail_file"
+  [ -n "$sha" ] || die "post: could not compute sha256 for $detail_file"
 
   collect_valid_events "$events_dir"
 
@@ -501,18 +533,22 @@ cmd_post() {
        | any(.[]; (.from_id // .from) == $from_id and .to == $target and .type == $type and .ref == $ref and .sha256 == $sha and (($now - (.ts // 0)) < $win))' \
       "${board_event_files[@]}" >/dev/null 2>&1 || dedup_rc=$?
     if [ "$dedup_rc" -eq 0 ]; then
-      rm -f "$tmp_payload"
       die "post: duplicate $type event for ref '$ref' within ${dedup_window}s window"
     elif [ "$dedup_rc" -ne 1 ]; then
-      rm -f "$tmp_payload"
       die "post: could not read board events"
     fi
   fi
 
-  local lock_key="" lock_path="" is_refresh=false posted_count=0
+  local lock_key="" lock_path="" is_refresh=false is_owner_free=false posted_count=0
   if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
     lock_key=$(safe_ref_key "$ref")
     lock_path=$locks_dir/$lock_key
+  fi
+
+  if [ "${#board_event_files[@]}" -gt 0 ]; then
+    posted_count=$(jq -s --arg from_id "$from_id" \
+      '[.[] | select((.from_id // .from) == $from_id and (.refresh // false) != true and (.owner_free // false) != true)] | length' \
+      "${board_event_files[@]}") || die "post: could not read board events"
   fi
 
   if [ "$type" = resource-lock ] && [ -L "$lock_path" ]; then
@@ -526,21 +562,13 @@ cmd_post() {
     fi
   fi
 
-  if [ "$type" != resource-free ]; then
-    if [ "${#board_event_files[@]}" -gt 0 ]; then
-      posted_count=$(jq -s --arg from_id "$from_id" \
-        '[.[] | select((.from_id // .from) == $from_id and .type != "resource-free" and (.refresh // false) != true)] | length' \
-        "${board_event_files[@]}") || { rm -f "$tmp_payload"; die "post: could not read board events"; }
-    fi
-    if [ "$is_refresh" != true ] && [ "$posted_count" -ge "$budget" ]; then
-      rm -f "$tmp_payload"
-      die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
-    fi
+  if [ "$type" != resource-free ] && [ "$is_refresh" != true ] && [ "$posted_count" -ge "$budget" ]; then
+    die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
   fi
 
-  local lock_created=0
+  local lock_created=0 lock_prev_val=""
   if [ "$type" = resource-lock ] || [ "$type" = resource-free ]; then
-    local lock_val cur owner_id rest owner_name cur_exp holder reclaim
+    local lock_val cur owner_id rest owner_name cur_exp holder reclaim tmp_lock
     reclaim=$locks_dir/.reclaim-$lock_key
     if [ "$type" = resource-lock ]; then
       lock_val="${from_id}:${from}:${expires_at}"
@@ -548,19 +576,12 @@ cmd_post() {
         lock_created=1
       else
         if [ ! -L "$lock_path" ]; then
-          if [ -e "$lock_path" ]; then
-            rm -f "$tmp_payload"
-            die "post: lock path $lock_path is not a symlink"
-          fi
+          [ ! -e "$lock_path" ] || die "post: lock path $lock_path is not a symlink"
           if [ "$posted_count" -ge "$budget" ]; then
-            rm -f "$tmp_payload"
             die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
           fi
           is_refresh=false
-          ln -s "$lock_val" "$lock_path" 2>/dev/null || {
-            rm -f "$tmp_payload"
-            die "post: could not claim lock for $ref"
-          }
+          ln -s "$lock_val" "$lock_path" 2>/dev/null || die "post: could not claim lock for $ref"
           lock_created=1
         else
           cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
@@ -575,10 +596,7 @@ cmd_post() {
             cur_exp=""
           fi
           if [ "$owner_id" = "$from_id" ]; then
-            if ! _acquire_reclaim_guard "$reclaim"; then
-              rm -f "$tmp_payload"
-              die "post: resource '$ref' lock is busy; retry"
-            fi
+            _acquire_reclaim_guard "$reclaim" || die "post: resource '$ref' lock is busy; retry"
             cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
             if [[ $cur == *:*:* ]]; then
               owner_id=${cur%%:*}
@@ -590,25 +608,23 @@ cmd_post() {
             fi
             if [ "$owner_id" != "$from_id" ]; then
               rmdir "$reclaim" 2>/dev/null || true
-              rm -f "$tmp_payload"
               die "post: resource '$ref' is locked by ${owner_name:-another lane}"
             fi
-            if ! rm -f "$lock_path" 2>/dev/null || ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
+            lock_prev_val=$cur
+            tmp_lock=$locks_dir/.tmp-$id
+            _post_tmp_lock=$tmp_lock
+            if ! ln -s "$lock_val" "$tmp_lock" 2>/dev/null || ! mv -f "$tmp_lock" "$lock_path" 2>/dev/null; then
               rmdir "$reclaim" 2>/dev/null || true
-              rm -f "$tmp_payload"
               die "post: could not refresh lock for $ref"
             fi
+            _post_tmp_lock=""
             rmdir "$reclaim" 2>/dev/null || true
             is_refresh=true
           elif [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
             if [ "$posted_count" -ge "$budget" ]; then
-              rm -f "$tmp_payload"
               die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
             fi
-            if ! _acquire_reclaim_guard "$reclaim"; then
-              rm -f "$tmp_payload"
-              die "post: resource '$ref' lock reclaim is busy; retry"
-            fi
+            _acquire_reclaim_guard "$reclaim" || die "post: resource '$ref' lock reclaim is busy; retry"
             # Re-verify expiry inside the atomic reclaim guard so we never unlink a fresh claim.
             cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
             if [[ $cur == *:*:* ]]; then
@@ -619,14 +635,12 @@ cmd_post() {
             if [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
               if ! rm -f "$lock_path" 2>/dev/null; then
                 rmdir "$reclaim" 2>/dev/null || true
-                rm -f "$tmp_payload"
                 die "post: could not clear expired lock for $ref"
               fi
             fi
             if ! ln -s "$lock_val" "$lock_path" 2>/dev/null; then
               holder=$(readlink "$lock_path" 2>/dev/null) || holder=""
               rmdir "$reclaim" 2>/dev/null || true
-              rm -f "$tmp_payload"
               if [[ $holder == *:*:* ]]; then
                 rest=${holder#*:}
                 holder=${rest%:*}
@@ -637,48 +651,52 @@ cmd_post() {
             is_refresh=false
             lock_created=1
           else
-            rm -f "$tmp_payload"
             die "post: resource '$ref' is locked by ${owner_name:-another lane} (expires at ${cur_exp:-unknown})"
           fi
         fi
       fi
     else
-      if [ -L "$lock_path" ]; then
-        if ! _acquire_reclaim_guard "$reclaim"; then
-          rm -f "$tmp_payload"
-          die "post: resource '$ref' lock is busy; retry"
-        fi
-        if [ -L "$lock_path" ]; then
-          cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
-          if [[ $cur == *:*:* ]]; then
-            owner_id=${cur%%:*}
-            rest=${cur#*:}
-            owner_name=${rest%:*}
-          else
-            owner_id=""
-            owner_name=$cur
-          fi
-          if [ "$owner_id" != "$from_id" ]; then
-            rmdir "$reclaim" 2>/dev/null || true
-            rm -f "$tmp_payload"
-            die "post: resource '$ref' is locked by ${owner_name:-another lane}; only the owner can free it"
-          fi
-          if ! rm -f "$lock_path" 2>/dev/null; then
-            rmdir "$reclaim" 2>/dev/null || true
-            rm -f "$tmp_payload"
-            die "post: could not remove lock for $ref"
-          fi
-        fi
-        rmdir "$reclaim" 2>/dev/null || true
-      elif [ -e "$lock_path" ]; then
-        rm -f "$tmp_payload"
-        die "post: lock path $lock_path is not a symlink"
+      if [ ! -L "$lock_path" ]; then
+        [ ! -e "$lock_path" ] || die "post: lock path $lock_path is not a symlink"
+        die "post: resource '$ref' is not locked"
       fi
+      _acquire_reclaim_guard "$reclaim" || die "post: resource '$ref' lock is busy; retry"
+      if [ ! -L "$lock_path" ]; then
+        rmdir "$reclaim" 2>/dev/null || true
+        die "post: resource '$ref' is not locked"
+      fi
+      cur=$(readlink "$lock_path" 2>/dev/null) || cur=""
+      if [[ $cur == *:*:* ]]; then
+        owner_id=${cur%%:*}
+        rest=${cur#*:}
+        owner_name=${rest%:*}
+        cur_exp=${cur##*:}
+      else
+        owner_id=""
+        owner_name=$cur
+        cur_exp=""
+      fi
+      if [ "$owner_id" = "$from_id" ]; then
+        is_owner_free=true
+      elif [[ $cur_exp =~ ^[0-9]{1,11}$ ]] && [ "$cur_exp" -gt 0 ] && [ "$now" -ge "$cur_exp" ]; then
+        if [ "$posted_count" -ge "$budget" ]; then
+          rmdir "$reclaim" 2>/dev/null || true
+          die "post: peer post budget reached ($posted_count/$budget for $from); use lane.sh escalate to contact your coordinator"
+        fi
+        is_owner_free=false
+      else
+        rmdir "$reclaim" 2>/dev/null || true
+        die "post: resource '$ref' is locked by ${owner_name:-another lane} (expires at ${cur_exp:-unknown})"
+      fi
+      lock_prev_val=$cur
+      if ! rm -f "$lock_path" 2>/dev/null; then
+        rmdir "$reclaim" 2>/dev/null || true
+        die "post: could not remove lock for $ref"
+      fi
+      rmdir "$reclaim" 2>/dev/null || true
     fi
   fi
 
-  local event_path=$events_dir/$id.json
-  local tmp_event=$events_dir/.tmp-$id.json
   if ! (
     umask 077
     jq -nc \
@@ -695,29 +713,31 @@ cmd_post() {
       --arg sha256 "$sha" \
       --argjson expires_at "$expires_at" \
       --argjson is_refresh "$is_refresh" \
+      --argjson is_owner_free "$is_owner_free" \
       '{id: $id, ts: $ts, from: $from, from_id: $from_id, to: (if $has_to then $to else null end), type: $type, ref: $ref, summary: $summary, file: $file, sha256: $sha256, expires_at: $expires_at}
-       + (if $is_refresh then {refresh: true} else {} end)' \
+       + (if $is_refresh then {refresh: true} else {} end)
+       + (if $is_owner_free then {owner_free: true} else {} end)' \
       >"$tmp_event"
   ); then
-    rm -f "$tmp_event" "$tmp_payload"
-    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
     die "post: could not write event file"
   fi
   if ! chmod 600 -- "$tmp_event" 2>/dev/null; then
-    rm -f "$tmp_event" "$tmp_payload"
-    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
     die "post: could not restrict event file to mode 600"
   fi
   if ! mv -f -- "$tmp_payload" "$payload_path" 2>/dev/null; then
-    rm -f "$tmp_event" "$tmp_payload"
-    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
     die "post: could not publish payload file"
   fi
+  _post_tmp_payload=""
   if ! mv -f -- "$tmp_event" "$event_path" 2>/dev/null; then
-    rm -f "$tmp_event" "$payload_path"
-    [ "$lock_created" = 0 ] || rm -f "$lock_path" 2>/dev/null || true
+    rm -f "$payload_path" 2>/dev/null || true
+    _rollback_lock "$lock_path" "$lock_created" "$lock_prev_val" "$locks_dir" "$id"
     die "post: could not publish event file"
   fi
+  _post_tmp_event=""
+  trap - EXIT
 
   printf 'lane.sh: posted %s %s (%s)\n' "$type" "$id" "$payload_path"
 }
