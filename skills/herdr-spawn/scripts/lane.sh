@@ -172,7 +172,6 @@ note() {
 _claude_transcript_has_goal() { # <transcript-file> <goal-id>
   local f=$1 ref=$2
   [ -f "$f" ] && [ -r "$f" ] || return 1
-  grep -Fq '"goal_status"' "$f" 2>/dev/null || return 1
   grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null || return 1
   # shellcheck disable=SC2016 # $needle is a jq variable, not a shell variable.
   jq -nRe --arg needle "goals/$ref/brief.md" '
@@ -185,8 +184,7 @@ _claude_transcript_has_goal() { # <transcript-file> <goal-id>
 
 # Verifies from Claude Code's own transcript that /goal took for this lane's brief.
 claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
-  local manifest=$1 ref=$2 session_id=${3:-} claude_cwd=${4:-} projects_dir workdir pdir f prev dup
-  local -a seen=()
+  local manifest=$1 ref=$2 session_id=${3:-} claude_cwd=${4:-} projects_dir workdir pdir prev_pdir='' f
   projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
   [ -d "$projects_dir" ] || return 1
   if [ "$app" = 0 ] && [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
@@ -194,26 +192,18 @@ claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
   fi
   if [[ $session_id =~ ^[A-Za-z0-9._-]+$ ]]; then
     for f in "$projects_dir"/*/"$session_id.jsonl"; do
-      [ -f "$f" ] && [ -r "$f" ] || continue
       _claude_transcript_has_goal "$f" "$ref" && return 0
-      seen+=("$f")
     done
   fi
   workdir=$(jq -r '.workdir // empty' "$manifest" 2>/dev/null) || workdir=
-  if [ "$claude_cwd" = "$workdir" ]; then claude_cwd=; fi
   for pdir in "$workdir" "$claude_cwd"; do
     [ -n "$pdir" ] || continue
     # shellcheck disable=SC2016 # $d is a jq variable, not a shell variable.
     pdir=$(jq -rn --arg d "$pdir" '$d | gsub("[^A-Za-z0-9-]"; "-")')
+    [ "$pdir" != "$prev_pdir" ] || continue
+    prev_pdir=$pdir
     [ -d "$projects_dir/$pdir" ] || continue
     for f in "$projects_dir/$pdir"/*.jsonl; do
-      [ -f "$f" ] && [ -r "$f" ] || continue
-      dup=0
-      for prev in ${seen[@]+"${seen[@]}"}; do
-        if [ "$prev" = "$f" ]; then dup=1; break; fi
-      done
-      [ "$dup" = 0 ] || continue
-      seen+=("$f")
       _claude_transcript_has_goal "$f" "$ref" && return 0
     done
   done
@@ -378,7 +368,9 @@ if [ "$cmd" = board ]; then
         | select(($l.lane_of | s) == $c)
         | ((.state == "live") and (.argv | type) == "array" and (.argv | length) > 1
             and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
-            and .foreground.argv != [.argv[0]]) as $launch_live
+            and (.foreground.argv | length) > 0
+            and (.foreground.argv == .argv
+              or ((.foreground.argv[0] // "" | split("/") | last // "" | ltrimstr("-")) != (.argv[0] // "" | split("/") | last // "")))) as $launch_live
         | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
@@ -405,11 +397,8 @@ if [ "$cmd" = board ]; then
     | [.goal_id, (.session_id // "" | gsub("[\r\n\u001f]"; "")), (.claude_cwd // "" | gsub("[\r\n\u001f]"; ""))]
     | join("\u001f")
   ' <<<"$lanes_json")
-  if [ "${#unverified_ids[@]}" -gt 0 ]; then
-    unverified_json=$(printf '%s\n' "${unverified_ids[@]}" | jq -R . | jq -sc .)
-  else
-    unverified_json='[]'
-  fi
+  # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
+  unverified_json=$(jq -nc '$ARGS.positional' --args ${unverified_ids[@]+"${unverified_ids[@]}"})
 
   fmt='%-17s %-20s %-18s %-6s %s\n'
   # shellcheck disable=SC2059

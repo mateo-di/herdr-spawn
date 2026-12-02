@@ -680,8 +680,11 @@ wait_for_hc_agent() {
           # shellcheck disable=SC2016 # jq variables, not shell variables.
           oc_state=$(jq -r '
             ((.argv | type) == "array" and (.argv | length) > 1
-              and (.foreground | type) == "object" and (.foreground.argv | type) == "array") as $has_fg
-            | if (.state != null and .state != "live") or ($has_fg and .foreground.argv == [.argv[0]]) then "exited"
+              and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
+              and (.foreground.argv | length) > 0) as $has_fg
+            | (.argv[0] // "" | split("/") | last // "") as $sh
+            | (.foreground.argv[0] // "" | split("/") | last // "" | ltrimstr("-")) as $fg
+            | if (.state != null and .state != "live") or ($has_fg and .foreground.argv != .argv and $fg == $sh) then "exited"
               elif .state == "live" and $has_fg then "running"
               else "" end
           ' <<<"$term_json" 2>/dev/null) || oc_state=
@@ -694,6 +697,7 @@ wait_for_hc_agent() {
                 break
               fi
               ;;
+            *) ready_polls=0 ;;
           esac
         fi
       fi

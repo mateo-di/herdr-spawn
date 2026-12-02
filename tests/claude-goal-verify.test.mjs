@@ -106,6 +106,7 @@ switch (basename(process.argv[1])) {
         if (row.hc_fg_mode === 'launch') foreground = { argv, name: 'zsh', pid: 100 };
         else if (row.hc_fg_mode === 'opencode') foreground = { argv: ['opencode', '--standalone'], name: 'opencode', pid: 101 };
         else if (row.hc_fg_mode === 'plain_shell') foreground = { argv: [argv[0]], name: 'zsh', pid: 100 };
+        else if (row.hc_fg_mode === 'login_shell') foreground = { argv: ['-' + basename(argv[0])], name: basename(argv[0]), pid: 100 };
         else if (row.hc_fg_mode === 'none') foreground = null;
         const labels = { ...row.labels };
         if (row.session) labels['claude.session'] = row.session;
@@ -280,10 +281,10 @@ for (const surface of ['herdr', 'hc']) {
     assert.equal(customBefore.goal_mode, 'custom');
     assert.equal(customBefore.goal_verification, 'unverified');
 
-    // Even when Claude trims leading/trailing whitespace from /goal args, it still verifies.
+    // Even when Claude trims leading/trailing whitespace or appends extra text after the brief path, it still verifies.
     const customBrief = f.briefOf(customBefore.goal_id);
     await f.writeTranscript(projectDir, 'my-custom-session', [
-      sentinelRow(`${customObj.trim()} (brief: ${customBrief})`, { sessionId: 'my-custom-session' }),
+      sentinelRow(`${customObj.trim()} (brief: ${customBrief}) -- trailing metadata`, { sessionId: 'my-custom-session' }),
     ]);
     assert.equal((await f.goalOf('custom-cc')).goal_verification, 'verified');
 
@@ -298,6 +299,29 @@ for (const surface of ['herdr', 'hc']) {
       }),
     ]);
     assert.equal((await f.goalOf('hashed-cc')).goal_verification, 'verified');
+
+    // In Herdr app mode, a transcript under claude.cwd (different from workdir) also verifies.
+    if (surface === 'hc') {
+      const otherCwd = join(f.root, 'other-claude.cwd');
+      await mkdir(otherCwd);
+      await f.spawnLane('claude', 'cwd-cc', 'Different claude.cwd objective');
+      const allRows = await f.rows();
+      const cwdRow = Object.values(allRows).find(r => r.name === 'cwd-cc');
+      cwdRow.claude_cwd = otherCwd;
+      await writeFile(f.db, JSON.stringify(allRows));
+      const cwdBefore = await f.goalOf('cwd-cc');
+      assert.equal(cwdBefore.goal_verification, 'unverified');
+      const boardBefore = (await f.invoke('lane.sh', ['board'])).stdout.split('\n').find(l => l.includes('cwd-cc'));
+      assert.match(boardBefore, /\(goal unverified\)/);
+      await f.writeTranscript(encodeProjectDir(otherCwd), 'other-cwd-session', [
+        sentinelRow(`Different claude.cwd objective (brief: ${f.briefOf(cwdBefore.goal_id)})`, {
+          sessionId: 'other-cwd-session',
+        }),
+      ]);
+      assert.equal((await f.goalOf('cwd-cc')).goal_verification, 'verified');
+      const boardAfter = (await f.invoke('lane.sh', ['board'])).stdout.split('\n').find(l => l.includes('cwd-cc'));
+      assert.doesNotMatch(boardAfter, /\(goal unverified\)/);
+    }
 
     // Non-Claude lanes keep existing verification semantics.
     await f.spawnLane('omp', 'omp-lane', 'OMP objective');
@@ -349,6 +373,21 @@ test('OpenCode lane in Herdr app succeeds when running without hc OSC 7501 statu
   const crashed = Object.values(await f.rows()).find(r => r.name === 'oc-crashed');
   assert.equal(crashed.labels.goal_startup, 'failed');
   assert.equal((await f.goalOf('oc-crashed')).goal_status, 'failed');
+
+  // 3b. OpenCode that exits back to a login shell (e.g. argv: ["-zsh"]) MUST also fail as exited.
+  await assert.rejects(
+    f.spawnLane('opencode', 'oc-login-exit', 'Exit to login shell', {
+      SHELL: '/usr/bin/zsh',
+      MOCK_HC_STATUS: 'null',
+      MOCK_HC_STATE: 'live',
+      MOCK_HC_TITLE: '',
+      MOCK_HC_FG: 'login_shell',
+    }),
+    /no agent detected in terminal \S+ \(process exited\)/
+  );
+  const loginExit = Object.values(await f.rows()).find(r => r.name === 'oc-login-exit');
+  assert.equal(loginExit.labels.goal_startup, 'failed');
+  assert.equal((await f.goalOf('oc-login-exit')).goal_status, 'failed');
 
   // 4. OpenCode terminal that exits completely (state: finished) MUST fail.
   await assert.rejects(
@@ -439,6 +478,16 @@ test('lane.sh board reports live OpenCode app lanes as working with age, and exi
         lane_report: 'start-g.555555555555', goal_mode: 'native', goal_startup: 'ready',
       },
     },
+    tLoginShell: {
+      id: 'tLoginShell', name: 'oc-login-shell', parent: 'parent',
+      hc_state: 'live', hc_status: null, hc_title: 'OC | stale-title', hc_fg_mode: 'login_shell',
+      argv: ['/usr/bin/zsh', '-ic', 'opencode --standalone; exec /usr/bin/zsh'],
+      created_ms: threeMinAgo,
+      labels: {
+        lane_of: 'parent', lane_mode: 'unit', lane_state: 'working',
+        lane_report: 'start-g.666666666666', goal_mode: 'managed', goal_startup: 'ready',
+      },
+    },
   };
   await writeFile(f.db, JSON.stringify(db));
 
@@ -460,6 +509,7 @@ test('lane.sh board reports live OpenCode app lanes as working with age, and exi
   assert.equal(rowOf('oc-exited-shell')[0], 'exited');
   assert.equal(rowOf('oc-finished')[0], 'exited');
   assert.equal(rowOf('cc-exited')[0], 'exited');
+  assert.equal(rowOf('oc-login-shell')[0], 'exited');
 });
 
 for (const surface of ['herdr', 'hc']) {
