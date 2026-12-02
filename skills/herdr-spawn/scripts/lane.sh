@@ -170,20 +170,13 @@ note() {
 }
 
 # Verifies from Claude Code's own transcript that /goal took for this lane's brief.
-claude_goal_verified() { # <manifest> <goal-id> <info-json>
-  local manifest=$1 ref=$2 info=$3 projects_dir session_id workdir claude_cwd pdir f prev dup
+claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
+  local manifest=$1 ref=$2 session_id=${3:-} claude_cwd=${4:-} projects_dir workdir pdir f prev dup
   local -a candidates=() seen=()
   projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
   [ -d "$projects_dir" ] || return 1
-  if [ "$app" = 1 ]; then
-    session_id=$(jq -r '.labels["claude.session"] // empty' <<<"$info" 2>/dev/null) || session_id=
-    claude_cwd=$(jq -r '.labels["claude.cwd"] // empty' <<<"$info" 2>/dev/null) || claude_cwd=
-  else
-    session_id=$(jq -r '(.result.agent.agent_session.value // .result.pane.agent_session.value) // empty' <<<"$info" 2>/dev/null) || session_id=
-    claude_cwd=
-    if [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
-      session_id=$(jq -r '.agent_session // empty' "${manifest%/*}/lane.json" 2>/dev/null) || session_id=
-    fi
+  if [ "$app" = 0 ] && [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
+    session_id=$(jq -r '.agent_session // empty' "${manifest%/*}/lane.json" 2>/dev/null) || session_id=
   fi
   if [[ $session_id =~ ^[A-Za-z0-9._-]+$ ]]; then
     for f in "$projects_dir"/*/"$session_id.jsonl"; do
@@ -259,8 +252,17 @@ if [ "$cmd" = goal ]; then
   claude_verified=0
   if jq -e --argjson meta "$metadata" \
     'select(.goal_id == $meta.goal_id and .goal_mode == $meta.goal_mode and (.objective | type) == "string" and .agent == "claude" and .goal_mode != "managed")' \
-    "$manifest" >/dev/null 2>&1 && claude_goal_verified "$manifest" "$ref" "$info"; then
-    claude_verified=1
+    "$manifest" >/dev/null 2>&1; then
+    if [ "$app" = 1 ]; then
+      session_id=$(jq -r '.labels["claude.session"] // empty' <<<"$info" 2>/dev/null) || session_id=
+      claude_cwd=$(jq -r '.labels["claude.cwd"] // empty' <<<"$info" 2>/dev/null) || claude_cwd=
+    else
+      session_id=$(jq -r '(.result.agent.agent_session.value // .result.pane.agent_session.value) // empty' <<<"$info" 2>/dev/null) || session_id=
+      claude_cwd=
+    fi
+    if claude_goal_verified "$manifest" "$ref" "$session_id" "$claude_cwd"; then
+      claude_verified=1
+    fi
   fi
   # Startup status only outranks the initial "working" state, not a lane's own report.
   jq -e --argjson meta "$metadata" --argjson claude_verified "$claude_verified" '
@@ -355,7 +357,7 @@ if [ "$cmd" = board ]; then
       [.result.agents[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
-        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
+        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
     addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
@@ -376,7 +378,7 @@ if [ "$cmd" = board ]; then
         | ((.state == "live") and (.argv | type) == "array" and (.argv | length) > 1
             and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
             and .foreground.argv != [.argv[0]]) as $launch_live
-        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
 
@@ -387,10 +389,31 @@ if [ "$cmd" = board ]; then
     exit 0
   fi
 
+  unverified_ids=()
+  while IFS=$'\x1f' read -r gid sid ccwd; do
+    [[ $gid =~ ^g\.[[:alnum:]]{12}$ ]] || continue
+    gmanifest=$statedir/goals/$gid/goal.json
+    [ -r "$gmanifest" ] || continue
+    if jq -e '.agent == "claude" and .goal_mode != "managed"' "$gmanifest" >/dev/null 2>&1 &&
+      ! claude_goal_verified "$gmanifest" "$gid" "$sid" "$ccwd"; then
+      unverified_ids+=("$gid")
+    fi
+  done < <(jq -r '
+    .[]
+    | select(.lane_state == "working" and .goal_startup == "ready" and (.goal_id | type) == "string")
+    | [.goal_id, (.session_id // "" | gsub("[\r\n\u001f]"; "")), (.claude_cwd // "" | gsub("[\r\n\u001f]"; ""))]
+    | join("\u001f")
+  ' <<<"$lanes_json")
+  if [ "${#unverified_ids[@]}" -gt 0 ]; then
+    unverified_json=$(printf '%s\n' "${unverified_ids[@]}" | jq -R . | jq -sc .)
+  else
+    unverified_json='[]'
+  fi
+
   fmt='%-17s %-20s %-18s %-6s %s\n'
   # shellcheck disable=SC2059
   printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
-  jq -r '
+  jq -r --argjson unverified "$unverified_json" '
     def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ");
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
@@ -422,7 +445,8 @@ if [ "$cmd" = board ]; then
       | (if (.mode == "app") and ($status | IN("stopped","working","needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $rawnote
       | (($rawnote // "") | clean) as $n1
       | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
-      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
+      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $n3
+      | (if $status == "working" and (.goal_id | type) == "string" and (.goal_id | IN($unverified[])) then (if $n3 == "" then "(goal unverified)" else $n3 + "  (goal unverified)" end) else $n3 end) as $note
       | (.name // "" | clean) as $name
       | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at // "" | clean), age: $age, note: $note}
     )

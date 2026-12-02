@@ -68,7 +68,7 @@ const pane = row => {
   const agent = {
     pane_id: row.id, name: row.name ?? null,
     tokens: Object.assign({}, ...Object.values(row.sources)),
-    agent: 'claude', agent_status: 'working',
+    agent: row.agent ?? 'claude', agent_status: row.agent_status ?? 'working',
   };
   if (row.session) agent.agent_session = { value: row.session };
   return agent;
@@ -144,6 +144,9 @@ switch (basename(process.argv[1])) {
     break;
   case 'herdr':
     switch (a + ' ' + b) {
+      case 'agent list':
+        out({ result: { agents: Object.values(db).map(pane) } });
+        break;
       case 'agent get':
         out({ result: { agent: pane(find(c) ?? no()) } });
         break;
@@ -458,3 +461,140 @@ test('lane.sh board reports live OpenCode app lanes as working with age, and exi
   assert.equal(rowOf('oc-finished')[0], 'exited');
   assert.equal(rowOf('cc-exited')[0], 'exited');
 });
+
+for (const surface of ['herdr', 'hc']) {
+  test(`lane.sh board (${surface}): surfaces (goal unverified) only for unverified working Claude lanes`, async t => {
+    const f = await makeFixture(t, surface);
+    const projectDir = encodeProjectDir(f.workdir);
+    const now = Math.floor(Date.now() / 1000);
+    const twoMinAgo = now - 120;
+
+    const writeManifest = async (goalId, agent, goalMode, objective) => {
+      const dir = join(f.state, 'herdr-spawn', 'goals', goalId);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'goal.json'), JSON.stringify({
+        goal_id: goalId, objective, goal_mode: goalMode, agent,
+        lane_mode: 'unit', workdir: f.workdir, task_class: 'impl',
+        parent_lane: null, model: null,
+      }));
+    };
+
+    const gEmpty = 'g.ccEmpty00001';
+    const gNoted = 'g.ccNoted00002';
+    const gDone = 'g.ccDone000003';
+    const gOc = 'g.ocWork000004';
+    const notedSession = '22222222-3333-4444-8555-666666666666';
+
+    await writeManifest(gEmpty, 'claude', 'native', 'Empty note objective');
+    await writeManifest(gNoted, 'claude', 'native', 'Noted objective');
+    await writeManifest(gDone, 'claude', 'native', 'Done objective');
+    await writeManifest(gOc, 'opencode', 'managed', 'OpenCode objective');
+
+    const db = surface === 'herdr'
+      ? {
+          pEmpty: {
+            id: 'pEmpty', name: 'cc-empty', agent: 'claude', agent_status: 'working',
+            sources: {
+              'herdr-spawn': { lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: '', lane_report: `${twoMinAgo}-1-1` },
+              'herdr-spawn-goal': { goal_id: gEmpty, goal_mode: 'native', goal_startup: 'ready' },
+            },
+          },
+          pNoted: {
+            id: 'pNoted', name: 'cc-noted', agent: 'claude', agent_status: 'working', session: notedSession,
+            sources: {
+              'herdr-spawn': { lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: 'running tests', lane_report: `${twoMinAgo}-2-2` },
+              'herdr-spawn-goal': { goal_id: gNoted, goal_mode: 'native', goal_startup: 'ready' },
+            },
+          },
+          pDone: {
+            id: 'pDone', name: 'cc-done', agent: 'claude', agent_status: 'idle',
+            sources: {
+              'herdr-spawn': { lane_of: 'parent', lane_mode: 'unit', lane_state: 'done', lane_note: 'all green', lane_report: `${twoMinAgo}-3-3` },
+              'herdr-spawn-goal': { goal_id: gDone, goal_mode: 'native', goal_startup: 'ready' },
+            },
+          },
+          pOc: {
+            id: 'pOc', name: 'oc-work', agent: 'opencode', agent_status: 'working',
+            sources: {
+              'herdr-spawn': { lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: 'building', lane_report: `${twoMinAgo}-4-4` },
+              'herdr-spawn-goal': { goal_id: gOc, goal_mode: 'managed', goal_startup: 'ready' },
+            },
+          },
+        }
+      : {
+          tEmpty: {
+            id: 'tEmpty', name: 'cc-empty', parent: 'parent',
+            hc_state: 'live', hc_status: { app: 'claude-code', state: 'working' }, hc_fg_mode: 'launch',
+            created_ms: twoMinAgo * 1000,
+            labels: {
+              lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: '',
+              lane_report: `start-${gEmpty}`, goal_id: gEmpty, goal_mode: 'native', goal_startup: 'ready',
+            },
+          },
+          tNoted: {
+            id: 'tNoted', name: 'cc-noted', parent: 'parent', session: notedSession,
+            hc_state: 'live', hc_status: { app: 'claude-code', state: 'working', msg: 'running tests' }, hc_fg_mode: 'launch',
+            created_ms: twoMinAgo * 1000,
+            labels: {
+              lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: '',
+              lane_report: `start-${gNoted}`, goal_id: gNoted, goal_mode: 'native', goal_startup: 'ready',
+            },
+          },
+          tDone: {
+            id: 'tDone', name: 'cc-done', parent: 'parent',
+            hc_state: 'live', hc_status: { app: 'claude-code', state: 'done' }, hc_fg_mode: 'launch',
+            created_ms: twoMinAgo * 1000,
+            labels: {
+              lane_of: 'parent', lane_mode: 'unit', lane_state: 'done', lane_note: 'all green',
+              lane_report: `${twoMinAgo}-3-3`, goal_id: gDone, goal_mode: 'native', goal_startup: 'ready',
+            },
+          },
+          tOc: {
+            id: 'tOc', name: 'oc-work', parent: 'parent',
+            hc_state: 'live', hc_status: null, hc_title: 'OC | lane-oc-work', hc_fg_mode: 'opencode',
+            argv: ['/usr/bin/zsh', '-ic', 'opencode --standalone; exec /usr/bin/zsh'],
+            created_ms: twoMinAgo * 1000,
+            labels: {
+              lane_of: 'parent', lane_mode: 'unit', lane_state: 'working', lane_note: 'building',
+              lane_report: `start-${gOc}`, goal_id: gOc, goal_mode: 'managed', goal_startup: 'ready',
+            },
+          },
+        };
+    await writeFile(f.db, JSON.stringify(db));
+
+    const boardRows = async () => {
+      const { stdout } = await f.invoke('lane.sh', ['board']);
+      const lines = stdout.trimEnd().split('\n');
+      assert.deepEqual(lines[0].trim().split(/\s+/), ['STATUS', 'LANE', 'AT', 'AGE', 'NOTE']);
+      return name => {
+        const line = lines.find(l => l.includes(name));
+        assert.ok(line, `missing row for ${name} in:\n${stdout}`);
+        return line;
+      };
+    };
+
+    const before = await boardRows();
+    assert.match(before('cc-empty'), /^working\s+cc-empty\s+\S+\s+\S+\s+\(goal unverified\)$/);
+    assert.match(before('cc-noted'), /^working\s+cc-noted\s+\S+\s+\S+\s+running tests  \(goal unverified\)$/);
+    assert.match(before('cc-done'), /^done\s+cc-done\s+\S+\s+\S+\s+all green$/);
+    assert.doesNotMatch(before('cc-done'), /\(goal unverified\)/);
+    assert.match(before('oc-work'), /^working\s+oc-work\s+\S+\s+\S+\s+building$/);
+    assert.doesNotMatch(before('oc-work'), /\(goal unverified\)/);
+
+    // Record the matching goal_status sentinel for cc-empty (found via workdir) and cc-noted (found via session ID).
+    await f.writeTranscript(projectDir, 'empty-session', [
+      sentinelRow(`Empty note objective (brief: ${f.briefOf(gEmpty)})`, { sessionId: 'empty-session' }),
+    ]);
+    await f.writeTranscript('-hashed-board-dir', notedSession, [
+      sentinelRow(`Noted objective (brief: ${f.briefOf(gNoted)})`, { sessionId: notedSession }),
+    ]);
+
+    const after = await boardRows();
+    assert.match(after('cc-empty'), /^working\s+cc-empty\s+\S+\s+\S+\s*$/);
+    assert.doesNotMatch(after('cc-empty'), /\(goal unverified\)/);
+    assert.match(after('cc-noted'), /^working\s+cc-noted\s+\S+\s+\S+\s+running tests$/);
+    assert.doesNotMatch(after('cc-noted'), /\(goal unverified\)/);
+    assert.doesNotMatch(after('cc-done'), /\(goal unverified\)/);
+    assert.doesNotMatch(after('oc-work'), /\(goal unverified\)/);
+  });
+}
