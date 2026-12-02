@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
-#       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
+#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
 # but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
@@ -23,9 +23,28 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+coord_rules() {
+  local skill=$here/../SKILL.md rules
+  [ -r "$skill" ] || return 1
+  rules=$(awk '
+    /^## Several children$/ { sec = "several"; next }
+    /^### Coordinating lanes$/ { sec = "coord"; next }
+    /^##/ { sec = ""; next }
+    sec == "several" && (/^- Children stay quiet/ || /^- While a lane is working/) { print }
+    sec == "coord" && /^- / { print }
+  ' "$skill")
+  [ -n "$rules" ] || return 1
+  printf 'You are a herdr-spawn coordinator (scripts: %s/spawn.sh, %s/lane.sh). Follow these rules:\n%s\n' \
+    "$here" "$here" "$rules"
+}
+if [ "$cmd" = coordinator ] && [ "${2:-}" = --rules ] && [ $# -eq 2 ]; then
+  coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+  exit 0
+fi
 command -v jq >/dev/null || die "jq is required"
 app=0
 touched=0
@@ -33,8 +52,8 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
   app=1
   command -v hc >/dev/null || die "hc is required"
 fi
-here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 statedir=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
+[[ $statedir = /* ]] || statedir=$PWD/$statedir
 
 # One stamp per call. reply and working report it plainly; done, escalate and milestone replace it with their report copy.
 stamp=$(date +%s)-$$-$RANDOM
@@ -174,6 +193,9 @@ case $cmd in
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
     ;;
   working) [ $# -eq 1 ] || die "$usage" ;;
+  coordinator)
+    [ $# -eq 1 ] || { [ $# -eq 2 ] && { [ "$2" = --quiet ] || [ "$2" = --rules ]; }; } || die "$usage"
+    ;;
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
@@ -368,6 +390,99 @@ if [ "$cmd" = board ]; then
     printf "$fmt" "$status" "$name" "$at" "$age" "$note"
   done
   [ "$failed" = 0 ] || echo "$unread" >&2
+  exit 0
+fi
+
+if [ "$cmd" = coordinator ]; then
+  cmode=${2:-}
+  herdr_ok=0
+  if [ "$app" = 1 ]; then
+    herdr_ok=1
+    if ! hc label "$HC_TERMINAL_ID" lane_role=coordinator >/dev/null 2>&1; then
+      [ "$cmode" = --quiet ] || die "could not record lane_role=coordinator on $HC_TERMINAL_ID"
+    fi
+  elif [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    herdr_ok=1
+    if command -v herdr >/dev/null; then
+      if ! herdr pane report-metadata "$HERDR_PANE_ID" --source herdr-spawn-role --token lane_role=coordinator >/dev/null 2>&1; then
+        [ "$cmode" = --quiet ] || die "could not record lane_role=coordinator on $HERDR_PANE_ID"
+      fi
+    elif [ "$cmode" != --quiet ]; then
+      die "herdr is required"
+    fi
+  fi
+
+  coord_uuid='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+  coord_colors=(red blue green yellow purple orange pink cyan)
+  coord_fixed_color=orange
+  cid=$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | LC_ALL=C tr 'A-F' 'a-f')
+  [[ $cid =~ $coord_uuid ]] || cid=''
+
+  if [ "$herdr_ok" = 0 ]; then
+    if [ -z "$cid" ]; then
+      [ "$cmode" = --quiet ] && exit 0
+      die "not inside Herdr (neither HERDR_ENV=1 nor HC_TERMINAL_ID)"
+    fi
+    [ "$cmode" = --quiet ] || echo "lane.sh: warning: not inside Herdr; no terminal or pane was labeled" >&2
+  fi
+
+  coord_known_color() {
+    local c
+    for c in "${coord_colors[@]}"; do [ "$c" != "$1" ] || return 0; done
+    return 1
+  }
+  coord_transcript_color() {
+    local files=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1.jsonl")
+    [ "${#files[@]}" -eq 1 ] && [ -f "${files[0]}" ] && [ -r "${files[0]}" ] || return 0
+    jq -nRr --arg id "$1" '
+      reduce (inputs | select(contains("\"agent-color\"")) | fromjson? | objects
+        | select(.type == "agent-color" and .sessionId == $id)) as $row (""; $row.agentColor)
+    ' "${files[0]}" 2>/dev/null || true
+  }
+  coord_write_identity() { # <session-id> <file>
+    local repo color staged
+    # A linked worktree's common directory is the main repository's. Outside git, the working directory names it.
+    if ! repo=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || [[ $repo != /* ]]; then repo=$PWD; fi
+    repo=${repo%/.git}
+    repo=$(printf '%s' "${repo##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
+    repo=${repo#"${repo%%[!.-]*}"}
+    color=$(coord_transcript_color "$1")
+    coord_known_color "$color" || color=$coord_fixed_color
+    (
+      umask 077
+      mkdir -p "${2%/*}" || exit
+      staged=$(mktemp "$2.XXXXXXXX") || exit
+      # Never over an existing request: another call of this session may have written it meanwhile.
+      jq -n --arg sessionId "$1" --arg name "coord-${repo:-session}" --arg color "$color" \
+        '{$sessionId, $name, $color, done: false}' >"$staged" && mv -n -- "$staged" "$2"
+      rm -f -- "$staged"
+    )
+  }
+
+  if [ -n "$cid" ]; then
+    file=$statedir/identity/$cid.json
+    [ -e "$file" ] || coord_write_identity "$cid" "$file" 2>/dev/null || true
+    request=$(jq -ser --arg id "$cid" '
+      select(length == 1) | .[0] | select(.sessionId == $id)
+      | if .done == true then "done"
+        else "\(.name | strings | select(test("\\Acoord-[A-Za-z0-9._-]+\\z"))) \(.color | strings)" end
+    ' "$file" 2>/dev/null) || request=
+    if [ "$request" != 'done' ]; then
+      cname=${request%% *} ccolor=${request#* }
+      if ! coord_known_color "$ccolor"; then
+        echo "lane.sh: warning: no usable coordinator name and color request at $file. Tell the user now, once:" \
+          "they can type /rename and /color to set this session's name and color" >&2
+      else
+        echo "lane.sh: coordinator name $cname and color $ccolor requested for this session, not applied yet. Tell the user" \
+          "now, once: if this session's name and color have not changed when this turn ends, they can type /rename $cname" \
+          "and /color $ccolor, whichever it lacks" >&2
+      fi
+    fi
+  fi
+
+  if [ "$cmode" != --quiet ]; then
+    coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+  fi
   exit 0
 fi
 

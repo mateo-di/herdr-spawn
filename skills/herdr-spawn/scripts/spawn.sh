@@ -457,12 +457,6 @@ claude_colors=(red blue green yellow purple orange pink cyan)
 # The coordinator's requested color; lanes never take it.
 coordinator_fixed_color=orange
 
-known_color() { # <value>
-  local color
-  for color in "${claude_colors[@]}"; do [ "$color" != "$1" ] || return 0; done
-  return 1
-}
-
 # The session ID of a Claude Code caller, lowercased; fails for any other caller.
 coordinator_id() {
   local id
@@ -490,49 +484,10 @@ requested_color() {
     2>/dev/null || true
 }
 
-write_identity() { # <session-id> <file>
-  local repo color
-  # A linked worktree's common directory is the main repository's. Outside git, the working directory names it.
-  if ! repo=$(git rev-parse --path-format=absolute --git-common-dir) || [[ $repo != /* ]]; then repo=$PWD; fi
-  repo=${repo%/.git}
-  repo=$(printf '%s' "${repo##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
-  repo=${repo#"${repo%%[!.-]*}"}
-  color=$(coordinator_color)
-  known_color "$color" || color=$coordinator_fixed_color
-  (
-    umask 077
-    mkdir -p "${2%/*}" || exit
-    staged=$(mktemp "$2.XXXXXXXX") || exit
-    # Never over an existing request: another spawn of this session may have written it meanwhile.
-    jq -n --arg sessionId "$1" --arg name "coord-${repo:-session}" --arg color "$color" \
-      '{$sessionId, $name, $color, done: false}' >"$staged" && mv -n -- "$staged" "$2"
-    rm -f -- "$staged"
-  )
-}
-
-# A lane makes a Claude Code caller its coordinator, and only that session can set its own name and color: leave
-# one request per session for the plugin's mod (hooks/coordinator-identity.mjs), and say so until it is done.
+# A lane makes its caller a coordinator: mark its Herdr terminal or pane and, for Claude Code, leave one identity
+# request per session for the plugin's mod (hooks/coordinator-identity.mjs).
 request_identity() {
-  local id file request name color
-  id=$(coordinator_id) || return 0
-  file=$statedir/identity/$id.json
-  [ -e "$file" ] || write_identity "$id" "$file" 2>/dev/null
-  request=$(jq -ser --arg id "$id" '
-    select(length == 1) | .[0] | select(.sessionId == $id)
-    | if .done == true then "done"
-      else "\(.name | strings | select(test("\\Acoord-[A-Za-z0-9._-]+\\z"))) \(.color | strings)" end
-  ' "$file" 2>/dev/null) || request=
-  [ "$request" != 'done' ] || return 0
-  name=${request%% *} color=${request#* }
-  if ! known_color "$color"; then
-    echo "spawn.sh: warning: no usable coordinator name and color request at $file. Tell the user now, once:" \
-      "they can type /rename and /color to set this session's name and color" >&2
-    return 0
-  fi
-  # A coordinator that spawns once gets no later turn from this script, so the user hears of it now.
-  echo "spawn.sh: coordinator name $name and color $color requested for this session, not applied yet. Tell the user" \
-    "now, once: if this session's name and color have not changed when this turn ends, they can type /rename $name" \
-    "and /color $color, whichever it lacks" >&2
+  "$scriptdir/lane.sh" coordinator --quiet
 }
 
 # A template that runs a subcommand (a bare word after `claude`), selects a session itself or where it runs, or

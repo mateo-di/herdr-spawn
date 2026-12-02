@@ -175,7 +175,10 @@ case "$1:$2" in
   pane:split) printf '%s\n' '{"result":{"pane":{"pane_id":"p-child"}}}' ;;
   tab:create) printf '%s\n' '{"result":{"root_pane":{"pane_id":"p-child"}}}' ;;
   pane:run) test-launch "$SHELL" -ic "$4" ;;
-  agent:rename|pane:report-metadata) ;;
+  agent:rename) ;;
+  pane:report-metadata)
+    if [[ ${3:-} == p-parent ]]; then printf '%s\n' "$*" >"$TEST_COORD_LABEL"; fi
+    ;;
   # The lanes watcher stops at once.
   pane:get) printf '%s\n' pane_not_found >&2; exit 1 ;;
   *) exit 99 ;;
@@ -193,6 +196,10 @@ case "$1:$2" in
   get:done-name) printf '%s\n' '{"state":"finished"}' ;;
   get:live-name) printf '%s\n' '{"state":"live"}' ;;
   get:*) exit 3 ;;
+  label:t-parent)
+    case "${3:-}" in lane_role=coordinator) ;; *) exit 1 ;; esac
+    printf '%s\n' "$3" >"$TEST_COORD_LABEL"
+    ;;
   label:t-child)
     case "${3:-}" in goal_startup=ready|goal_startup=blocked) ;; *) exit 1 ;; esac
     printf '%s\n' "$3" >"$TEST_LABEL"
@@ -254,7 +261,7 @@ export TEST_INPUT="$tmp/input" TEST_SHELLS="$tmp/shells"
 unset CLAUDE_CODE_SESSION_ID OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT HERDR_SPAWN_SESSION_NAME \
   HERDR_PANE_ID HERDR_WORKSPACE_ID
 export TEST_SPACE=sp-parent TEST_TAB=tb-parent TEST_ARGS="$tmp/args"
-export TEST_LABEL="$tmp/label" TEST_UI="$tmp/ui" TEST_UI_SHOWS_TAB=1 TEST_RENAME_FAIL=0
+export TEST_LABEL="$tmp/label" TEST_COORD_LABEL="$tmp/coord-label" TEST_UI="$tmp/ui" TEST_UI_SHOWS_TAB=1 TEST_RENAME_FAIL=0
 export HERDR_SPAWN_CONFIG="$tmp/no-config" XDG_STATE_HOME="$tmp/state"
 export CLAUDE_CONFIG_DIR="$tmp/claude"
 : >"$TEST_UI"
@@ -504,6 +511,7 @@ run_spawn() {
   : >"$TEST_CALLS"
   : >"$TEST_TIMEOUTS"
   : >"$TEST_STATUS"
+  : >"$TEST_COORD_LABEL"
   printf '%s\n' "$@" >"$tmp/spawned"
   bash "$script" "$@" >/dev/null 2>"$err"
 }
@@ -1016,13 +1024,16 @@ check_silent() { if grep -Fq 'coordinator name' "$err"; then return 1; fi; }
 run_spawn "${lane[@]}" claude id-no-caller "$prompt"
 check_claude_color id-no-caller red
 check_silent
+grep -Fxq 'lane_role=coordinator' "$TEST_COORD_LABEL"
 CLAUDE_CODE_SESSION_ID=not-a-session run_spawn "${lane[@]}" claude id-bad-caller "$prompt"
 check_silent
 CLAUDE_CODE_SESSION_ID=$me run_spawn claude id-ordinary "$prompt"
 check_claude_color id-ordinary red
 check_silent
+[[ ! -s $TEST_COORD_LABEL ]]
 CLAUDE_CODE_SESSION_ID=$me run_spawn --tab "$tmp/work tree" claude id-ordinary-tab "$prompt"
 check_silent
+[[ ! -s $TEST_COORD_LABEL ]]
 [[ ! -e $identity ]]
 printf '%s\n' 'PASS: ordinary spawns and callers without a Claude session ID request no coordinator identity'
 
@@ -1121,6 +1132,7 @@ HERDR_ENV=1 HERDR_PANE_ID=p-parent run_spawn "${lane[@]}" claude id-tui "$prompt
 check_request coord-main-repo.x orange
 check_notice coord-main-repo.x orange
 check_claude_color id-tui red
+grep -Fq -- 'p-parent --source herdr-spawn-role --token lane_role=coordinator' "$TEST_COORD_LABEL"
 # Let the detached watcher end before the directory goes.
 for _ in $(seq 50); do
   ! grep -Fq 'is gone' "$XDG_STATE_HOME/herdr-spawn/watch-p-parent.log" 2>/dev/null || break

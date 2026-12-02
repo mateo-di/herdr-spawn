@@ -23,8 +23,8 @@ Today a session becomes a coordinator only when `spawn.sh --lane` writes `$XDG_S
 
 ### 4. Behavior (short rules, derived from SKILL.md, surviving compaction/resume)
 
-- **Options for rule source**: (a) a separate rules file (drifts from `SKILL.md`); (b) HTML markers in `SKILL.md`; (c) extract bullet lines (`^- `) under `### Coordinating lanes` in `SKILL.md` via `lane.sh coordinator --rules`.
-- **Choice for source**: **(c)**. Keeps `SKILL.md` clean Markdown with one source of truth; prose notes are skipped and every rule bullet (~500 tokens) stays in sync.
+- **Options for rule source**: (a) a separate rules file (drifts from `SKILL.md`); (b) HTML markers in `SKILL.md`; (c) extract bullet lines (`^- `) under `### Coordinating lanes` plus the quiet-by-default and plain-text-question bullets under `## Several children` in `SKILL.md` via `lane.sh coordinator --rules`.
+- **Choice for source**: **(c)**. Keeps `SKILL.md` clean Markdown with one source of truth; prose notes are skipped and every rule bullet (~600 tokens) stays in sync.
 - **Options for injection & persistence**: (a) `prompt.section` with `breakPromptCache: true` (busts prompt cache, requires mods); (b) `UserPromptSubmit` on every turn (repeats rules every turn); (c) initial rules from `/coordinator` `context` (verified `CommandRunResult.context`) or `lane.sh coordinator` stdout, plus a `SessionStart` (`compact|resume`) hook `hooks/coordinator-context.sh` in `hooks/hooks.json` emitting `hookSpecificOutput.additionalContext` (verified in Claude Code Hooks reference) when `identity/<session-id>.json` matches `session_id`.
 - **Choice for injection**: **(c)**. Zero prompt-cache bust, zero per-turn overhead, works after compaction and resume even without mods, ignores `/clear` and `/fork` (new `session_id`), and refreshes `lane_role=coordinator` on `resume`.
 
