@@ -160,7 +160,7 @@ read_events_json() {
   fi
   local filter='(def no_ctl: test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]") | not; select(
     type == "object"
-    and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
+    and (.id | type) == "string" and (.id | no_ctl) and (.id | test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z"))
     and (.ts | type) == "number"
     and (.from | type) == "string" and (.from | no_ctl)
     and (.from_addr | type) == "string" and (.from_addr | no_ctl)

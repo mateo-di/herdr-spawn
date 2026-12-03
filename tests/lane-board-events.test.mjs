@@ -1306,3 +1306,50 @@ test('TUI reused lane name targets live pane to_addr rather than older done pane
   assert.equal(all.filter(p => p.target === 'w1:p2').length, 0, 'must not prompt older done pane w1:p2');
   assert.equal(all.filter(p => p.target === 'w1:p0').length, 0, 'must not escalate to coordinator');
 });
+
+test('event with trailing newline in id ("500-1-1\\n") is dropped by events, lanes-deliver.sh --peer, and lanes-watch.sh', async t => {
+  const now = Math.floor(Date.now() / 1000);
+
+  // App: lane.sh events + lanes-deliver.sh --peer
+  const app = await setupApp(t);
+  const cBoard = join(app.boardDir, 'tCoord');
+  for (const d of [app.boardDir, cBoard, join(cBoard, 'events'), join(cBoard, 'payloads'), join(cBoard, 'locks'), join(cBoard, 'state'), join(cBoard, 'state', 'delivered'), join(cBoard, 'state', 'superseded'), join(cBoard, 'state', 'expired')]) {
+    await mkdir(d, { mode: 0o700, recursive: true });
+    await chmod(d, 0o700);
+  }
+  await writeFile(join(cBoard, 'events', '500-1-1.json'), JSON.stringify({
+    id: '500-1-1\n', ts: now, from: 'lane-a', from_addr: 'tA', to: 'lane-b', to_addr: 'tB',
+    type: 'dep-changed', ref: 'nl-id', summary: 'trailing newline id', file: app.detail, sha256: 'abc', expires_at: now + 600,
+  }), { mode: 0o600 });
+
+  const rEv = spawnSync('bash', [laneSh, 'events'], { env: app.coordEnv('tCoord'), encoding: 'utf8' });
+  assert.equal(rEv.status, 0, rEv.stderr);
+  assert.equal(rEv.stdout.trim(), 'no board events');
+
+  const rDel = spawnSync('bash', [lanesDeliverSh, '--peer', 'tB', 'tCoord'], {
+    env: app.coordEnv('tCoord'),
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.equal(rDel.status, 0, rDel.stderr);
+  assert.equal(readJsonLines(app.sendsPath).length, 0, 'must not send event with trailing newline in id');
+
+  // TUI: lanes-watch.sh drops it with 0 prompts to idle target pane w1:p2
+  const tui = await setupTui(t);
+  await tui.setDb(db => { db.agents.b.agent_status = 'idle'; });
+  const tBoard = join(tui.boardDir, 'w1_p0');
+  for (const d of [tui.boardDir, tBoard, join(tBoard, 'events'), join(tBoard, 'payloads'), join(tBoard, 'locks'), join(tBoard, 'state'), join(tBoard, 'state', 'delivered'), join(tBoard, 'state', 'superseded'), join(tBoard, 'state', 'expired')]) {
+    await mkdir(d, { mode: 0o700, recursive: true });
+    await chmod(d, 0o700);
+  }
+  await writeFile(join(tBoard, 'events', '500-1-1.json'), JSON.stringify({
+    id: '500-1-1\n', ts: now, from: 'lane-a', from_addr: 'w1:p1', to: 'lane-b', to_addr: 'w1:p2',
+    type: 'dep-changed', ref: 'nl-id-tui', summary: 'trailing newline id', file: tui.detail, sha256: 'abc', expires_at: now + 600,
+  }), { mode: 0o600 });
+
+  const watcher = spawn('bash', [lanesWatchSh, 'w1:p0'], { cwd: tui.root, env: tui.coordEnv('w1:p0'), stdio: 'ignore' });
+  t.after(() => { if (watcher.exitCode === null && watcher.signalCode === null) watcher.kill(); });
+
+  await delay(1500);
+  assert.equal(readJsonLines(tui.promptsPath).length, 0, 'lanes-watch.sh must send 0 prompts for trailing-newline id');
+});
