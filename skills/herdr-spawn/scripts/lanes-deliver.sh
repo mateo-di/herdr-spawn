@@ -96,19 +96,21 @@ if [ "${1:-}" = "--peer" ]; then
       printf '[]'
       return 0
     fi
-    local filter='select(
+    local filter='(def no_ctl: test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]") | not; select(
       type == "object"
       and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
       and (.ts | type) == "number"
-      and (.from | type) == "string" and (.from_addr | type) == "string"
-      and (.to == null or (.to | type) == "string")
-      and (.to_addr == null or (.to_addr | type) == "string")
+      and (.from | type) == "string" and (.from | no_ctl)
+      and (.from_addr | type) == "string" and (.from_addr | no_ctl)
+      and (.to == null or ((.to | type) == "string" and (.to | no_ctl)))
+      and (.to_addr == null or ((.to_addr | type) == "string" and (.to_addr | no_ctl)))
       and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
-      and (.ref | type) == "string" and (.summary | type) == "string"
-      and (.file == null or (.file | type) == "string")
+      and (.ref | type) == "string" and (.ref | no_ctl)
+      and (.summary | type) == "string" and (.summary | no_ctl)
+      and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
       and (.expires_at == null or (.expires_at | type) == "number")
-      and (.sha256 == null or (.sha256 | type) == "string")
-    )'
+      and (.sha256 == null or ((.sha256 | type) == "string" and (.sha256 | no_ctl)))
+    ))'
     if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
       return 0
     fi
@@ -139,21 +141,29 @@ if [ "${1:-}" = "--peer" ]; then
       ' <<<"$events"
   }
 
+  is_valid_id() {
+    local LC_ALL=C
+    local val=$1 re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+    [[ $val =~ $re ]]
+  }
+
   escalate_peer_expired() {
     local ev_id=$1 ev_from=$2 ev_from_addr=$3 ev_to=$4 ev_ref=$5 ev_file=$6
-    local emsg sendrc=0 emsg_q detach=nohup
+    local emsg sendrc=0 emsg_q fa_q detach=nohup
+    is_valid_id "$ev_id" || return 0
     (umask 077; : >"$board/state/expired/$ev_id" && chmod 600 -- "$board/state/expired/$ev_id")
     emsg=$(jq -nr --arg from "$ev_from" --arg to "$ev_to" --arg ref "$ev_ref" --arg file "$ev_file" '
       def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
       "[lane \($from | clean)] peer dep-changed to \($to | clean) expired undelivered (ref: \($ref | clean)). Read: \($file | clean)"
     ')
-    HC_TERMINAL_ID="$ev_from_addr" hc send "$coord" -- "$emsg" >/dev/null 2>&1 || sendrc=$?
+    fa_q=$(printf '%s' "$ev_from_addr" | tr -d '\t\n\r')
+    HC_TERMINAL_ID="$fa_q" hc send "$coord" -- "$emsg" >/dev/null 2>&1 || sendrc=$?
     if [ "$sendrc" -eq 0 ]; then
       log "escalated expired peer event $ev_id to $coord"
     elif [ "$sendrc" -eq 9 ]; then
       if (umask 077; mkdir -p "$state") 2>/dev/null; then
         emsg_q=$(printf '%s' "$emsg" | tr '\t\n\r' '   ')
-        (umask 077; printf 'peer-expired\t%s\t%s\t%s\n' "$ev_from_addr" "$ev_id" "$emsg_q" >>"$state/app-queue-$coord_key.txt")
+        (umask 077; printf 'peer-expired\t%s\t%s\t%s\n' "$fa_q" "$ev_id" "$emsg_q" >>"$state/app-queue-$coord_key.txt")
         if command -v setsid >/dev/null 2>&1; then detach=setsid; fi
         "$detach" "$here/lanes-deliver.sh" "$coord" >>"$state/deliver-$coord_key.log" 2>&1 </dev/null &
         log "queued expired peer escalation $ev_id for busy coordinator $coord"
@@ -173,7 +183,7 @@ if [ "${1:-}" = "--peer" ]; then
     sup_ids=$(jq -r 'group_by([.from, (.to // ""), .type, .ref]) | map(sort_by([.ts, .id]) | .[:-1][]) | .[].id' <<<"$pending")
     if [ -n "$sup_ids" ]; then
       while IFS= read -r sid; do
-        [ -n "$sid" ] || continue
+        is_valid_id "$sid" || continue
         (umask 077; : >"$board/state/superseded/$sid" && chmod 600 -- "$board/state/superseded/$sid")
         log "superseded peer event $sid"
       done <<<"$sup_ids"
@@ -182,9 +192,13 @@ if [ "${1:-}" = "--peer" ]; then
 
     # Expire events past TTL and escalate once per expired event to coordinator.
     now=$(date +%s)
-    exp_rows=$(jq -r --argjson now "$now" \
-      '.[] | select(.expires_at != null and $now >= .expires_at) | [.id, .from, .from_addr, (.to // ""), .ref, (.file // "")] | join("\u001f")' \
-      <<<"$pending")
+    exp_rows=$(jq -r --argjson now "$now" '
+      def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+      .[]
+      | select(.expires_at != null and $now >= .expires_at)
+      | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+      | join("\u001f")
+    ' <<<"$pending")
     if [ -n "$exp_rows" ]; then
       while IFS=$'\x1f' read -r eid efrom efa eto eref efile; do
         [ -n "$eid" ] || continue
@@ -235,7 +249,12 @@ if [ "${1:-}" = "--peer" ]; then
 
     if [ "$gone" -eq 1 ]; then
       log "peer target $target is gone or finished; escalating remaining events to $coord"
-      gone_rows=$(jq -r '.[] | [.id, .from, .from_addr, (.to // ""), .ref, (.file // "")] | join("\u001f")' <<<"$pending")
+      gone_rows=$(jq -r '
+        def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+        .[]
+        | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+        | join("\u001f")
+      ' <<<"$pending")
       while IFS=$'\x1f' read -r eid efrom efa eto eref efile; do
         [ -n "$eid" ] || continue
         escalate_peer_expired "$eid" "$efrom" "$efa" "$eto" "$eref" "$efile"
@@ -265,7 +284,7 @@ if [ "${1:-}" = "--peer" ]; then
       sendfails=0
       del_ids=$(jq -r '.[].id' <<<"$pending")
       while IFS= read -r did; do
-        [ -n "$did" ] || continue
+        is_valid_id "$did" || continue
         (umask 077; : >"$board/state/delivered/$did" && chmod 600 -- "$board/state/delivered/$did")
       done <<<"$del_ids"
       log "delivered peer event(s) to $target: $text"

@@ -1204,3 +1204,105 @@ test('App direct-send defers to an already-running --peer deliverer to prevent d
   const idx2 = sends[0].text.indexOf('second ordered');
   assert.ok(idx1 >= 0 && idx2 > idx1, `expected ordered coalesced batch, got: ${sends[0].text}`);
 });
+
+test('newline injection in from cannot truncate arbitrary files (hand-written event and lane.sh post)', async t => {
+  const { root, boardDir, detail, laneEnv, coordEnv, setDb, sendsPath } = await setupApp(t);
+  const cBoard = join(boardDir, 'tCoord');
+  for (const d of [boardDir, cBoard, join(cBoard, 'events'), join(cBoard, 'payloads'), join(cBoard, 'locks'), join(cBoard, 'state'), join(cBoard, 'state', 'delivered'), join(cBoard, 'state', 'superseded'), join(cBoard, 'state', 'expired')]) {
+    await mkdir(d, { mode: 0o700, recursive: true });
+    await chmod(d, 0o700);
+  }
+  const victim = join(root, 'victim.txt');
+  await writeFile(victim, '123456789');
+  assert.equal((await stat(victim)).size, 9);
+
+  const now = Math.floor(Date.now() / 1000);
+  const evilName = 'lane-a\n../../../../victim.txt';
+
+  // (1) Hand-written expired event with newline + path traversal in `from` is dropped by lanes-deliver.sh --peer
+  await writeFile(join(cBoard, 'events', '400-1-1.json'), JSON.stringify({
+    id: '400-1-1', ts: now - 10, from: evilName, from_addr: 'tA', to: 'lane-b', to_addr: 'tB',
+    type: 'dep-changed', ref: 'evil-nl', summary: 'inject', file: detail, sha256: 'abc', expires_at: now - 5,
+  }), { mode: 0o600 });
+
+  const rDel = spawnSync('bash', [lanesDeliverSh, '--peer', 'tB', 'tCoord'], { env: coordEnv('tCoord'), encoding: 'utf8' });
+  assert.equal(rDel.status, 0, rDel.stderr);
+  assert.equal((await stat(victim)).size, 9, 'victim.txt must not be truncated by hand-written event');
+  assert.equal(await readFile(victim, 'utf8'), '123456789');
+  assert.equal(readJsonLines(sendsPath).length, 0);
+
+  // (2) lane.sh post from a terminal named with newline + traversal falls back to from_addr ("tA")
+  await setDb(db => {
+    db.terminals.tA.name = evilName;
+    db.terminals.tB.status = { state: 'working' };
+  });
+  const rPost = spawnSync('bash', [laneSh, 'post', 'dep-changed', '--ref', 'r1', '--to', 'lane-b', '--ttl', '1', 's', detail], {
+    env: laneEnv('tA'),
+    encoding: 'utf8',
+  });
+  assert.equal(rPost.status, 0, rPost.stderr);
+
+  const evFiles = (await readdir(join(cBoard, 'events'))).filter(f => f.endsWith('.json') && f !== '400-1-1.json');
+  assert.equal(evFiles.length, 1);
+  const posted = JSON.parse(await readFile(join(cBoard, 'events', evFiles[0]), 'utf8'));
+  assert.equal(posted.from, 'tA', 'invalid terminal name must fall back to from_addr');
+
+  // Wait for TTL expiry and coordinator escalation
+  const sends = await waitUntil(() => {
+    const arr = readJsonLines(sendsPath);
+    return arr.length > 0 ? arr : null;
+  });
+  await waitUntil(() => !existsSync(join(cBoard, 'deliver-tB.lock')));
+
+  assert.equal((await stat(victim)).size, 9, 'victim.txt must remain untouched after expiry escalation');
+  assert.equal(await readFile(victim, 'utf8'), '123456789');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].target, 'tCoord');
+  assert.equal(sends[0].sender, 'tA');
+  assert.match(sends[0].text, /^\[lane tA\] peer dep-changed to lane-b expired undelivered \(ref: r1\)\. Read: /);
+});
+
+test('TUI reused lane name targets live pane to_addr rather than older done pane with same name', async t => {
+  const { root, boardDir, detail, laneEnv, coordEnv, promptsPath } = await setupTui(t, {
+    coord: { pane_id: 'w1:p0', name: 'coord', agent: 'claude', agent_status: 'idle', completion_seq: 0, tokens: {} },
+    a: { pane_id: 'w1:p1', name: 'lane-a', agent: 'claude', agent_status: 'working', completion_seq: 0, tokens: { lane_of: 'w1:p0', lane_mode: 'unit', lane_state: 'working', lane_report: '1-1-1' } },
+    bOld: { pane_id: 'w1:p2', name: 'lane-b', agent: 'claude', agent_status: 'idle', completion_seq: 0, tokens: { lane_of: 'w1:p0', lane_mode: 'unit', lane_state: 'done', lane_report: '1-1-2' } },
+    bLive: { pane_id: 'w1:p3', name: 'lane-b', agent: 'claude', agent_status: 'idle', completion_seq: 0, tokens: { lane_of: 'w1:p0', lane_mode: 'unit', lane_state: 'working', lane_report: '1-1-3' } },
+  });
+
+  // Post dep-changed to lane-b: must resolve to live pane w1:p3 (not older done pane w1:p2)
+  const r = spawnSync('bash', [laneSh, 'post', 'dep-changed', '--ref', 'reuse-tui', '--to', 'lane-b', 'for live pane', detail], {
+    env: laneEnv('w1:p1', 'w1:p0'),
+    encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr);
+
+  const evDir = join(boardDir, 'w1_p0', 'events');
+  const evFiles = (await readdir(evDir)).filter(f => f.endsWith('.json'));
+  assert.equal(evFiles.length, 1);
+  const ev = JSON.parse(await readFile(join(evDir, evFiles[0]), 'utf8'));
+  assert.equal(ev.to_addr, 'w1:p3');
+
+  // Pre-seed seen snapshot so watcher does not emit an initial done notice for bOld
+  const stateDir = join(root, 'xdg', 'herdr-spawn');
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, 'seen-w1_p0.json'), JSON.stringify([
+    { name: 'lane-a', pane_id: 'w1:p1', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: '1-1-1' },
+    { name: 'lane-b', pane_id: 'w1:p2', agent: 'claude', agent_status: 'idle', completion_seq: 0, mode: 'unit', state: 'done', note: null, report: '1-1-2' },
+    { name: 'lane-b', pane_id: 'w1:p3', agent: 'claude', agent_status: 'idle', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: '1-1-3' },
+  ]));
+
+  const watcher = spawn('bash', [lanesWatchSh, 'w1:p0'], { cwd: root, env: coordEnv('w1:p0'), stdio: 'ignore' });
+  t.after(() => { if (watcher.exitCode === null && watcher.signalCode === null) watcher.kill(); });
+
+  const prompts = await waitUntil(() => {
+    const arr = readJsonLines(promptsPath).filter(p => p.target === 'w1:p3');
+    return arr.length > 0 ? arr : null;
+  });
+  await delay(1200);
+  const all = readJsonLines(promptsPath);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].text, /\[peer-data from=lane-a type=dep-changed ref=reuse-tui\] for live pane\./);
+  assert.equal(all.filter(p => p.target === 'w1:p2').length, 0, 'must not prompt older done pane w1:p2');
+  assert.equal(all.filter(p => p.target === 'w1:p0').length, 0, 'must not escalate to coordinator');
+});

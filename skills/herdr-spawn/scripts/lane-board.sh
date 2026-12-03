@@ -158,19 +158,21 @@ read_events_json() {
     printf '[]'
     return 0
   fi
-  local filter='select(
+  local filter='(def no_ctl: test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]") | not; select(
     type == "object"
     and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
     and (.ts | type) == "number"
-    and (.from | type) == "string" and (.from_addr | type) == "string"
-    and (.to == null or (.to | type) == "string")
-    and (.to_addr == null or (.to_addr | type) == "string")
+    and (.from | type) == "string" and (.from | no_ctl)
+    and (.from_addr | type) == "string" and (.from_addr | no_ctl)
+    and (.to == null or ((.to | type) == "string" and (.to | no_ctl)))
+    and (.to_addr == null or ((.to_addr | type) == "string" and (.to_addr | no_ctl)))
     and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
-    and (.ref | type) == "string" and (.summary | type) == "string"
-    and (.file == null or (.file | type) == "string")
+    and (.ref | type) == "string" and (.ref | no_ctl)
+    and (.summary | type) == "string" and (.summary | no_ctl)
+    and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
     and (.expires_at == null or (.expires_at | type) == "number")
-    and (.sha256 == null or (.sha256 | type) == "string")
-  )'
+    and (.sha256 == null or ((.sha256 | type) == "string" and (.sha256 | no_ctl)))
+  ))'
   if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
     return 0
   fi
@@ -344,23 +346,29 @@ cmd_post() {
     fi
   fi
 
-  local from_addr from sinfo
+  local from_addr from sinfo from_re='^[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}$'
   if [ "$app" = 1 ]; then
     : "${HC_TERMINAL_ID:?lane.sh post runs inside a lane: HC_TERMINAL_ID is not set}"
     : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
     : "${LANE_MODE:?lane.sh post runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
     from_addr=$HC_TERMINAL_ID
+    ! has_cntrl "$from_addr" || die "sender address contains control characters"
     sinfo=$(unset HC_TERMINAL_ID; hc get "$from_addr" --json 2>/dev/null) || sinfo='{}'
     from=$(jq -r '.name // empty' <<<"$sinfo" 2>/dev/null) || from=
-    [ -n "$from" ] || from=$from_addr
+    if [ -z "$from" ] || ! match_re_c "$from" "$from_re"; then
+      from=$from_addr
+    fi
   else
     : "${HERDR_PANE_ID:?lane.sh post runs inside a lane: HERDR_PANE_ID is not set}"
     : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
     : "${LANE_MODE:?lane.sh post runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
     from_addr=$HERDR_PANE_ID
+    ! has_cntrl "$from_addr" || die "sender address contains control characters"
     sinfo=$(herdr agent get "$from_addr" 2>/dev/null) || sinfo='{}'
     from=$(jq -r '.result.agent.name // empty' <<<"$sinfo" 2>/dev/null) || from=
-    [ -n "$from" ] || from=$from_addr
+    if [ -z "$from" ] || ! match_re_c "$from" "$from_re"; then
+      from=$from_addr
+    fi
   fi
 
   local to_addr='' tinfo='' tstate='' tstatus='' tlane_state=''
