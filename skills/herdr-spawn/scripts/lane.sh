@@ -2,7 +2,7 @@
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
 #                           lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" [<detail-file>] | events [...] | peers | wait-event ...
-#       (in the coordinator): lane.sh reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>] | events [...] | peers
+#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>] | events [...] | peers
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
 # but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
@@ -24,9 +24,28 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--coordinator <id>] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+coord_rules() {
+  local skill=$here/../SKILL.md rules
+  [ -r "$skill" ] || return 1
+  rules=$(awk '
+    /^## Several children$/ { sec = "several"; next }
+    /^### Coordinating lanes$/ { sec = "coord"; next }
+    /^##/ { sec = ""; next }
+    sec == "several" && (/^- Children stay quiet/ || /^- While a lane is working/) { print }
+    sec == "coord" && /^- / { print }
+  ' "$skill")
+  [ -n "$rules" ] || return 1
+  printf 'You are a herdr-spawn coordinator (scripts: %s/spawn.sh, %s/lane.sh). Follow these rules:\n%s\n' \
+    "$here" "$here" "$rules"
+}
+if [ "$cmd" = coordinator ] && [ "${2:-}" = --rules ] && [ $# -eq 2 ]; then
+  coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+  exit 0
+fi
 command -v jq >/dev/null || die "jq is required"
 app=0
 touched=0
@@ -34,8 +53,8 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
   app=1
   command -v hc >/dev/null || die "hc is required"
 fi
-here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 statedir=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
+[[ $statedir = /* ]] || statedir=$PWD/$statedir
 
 # One stamp per call. reply and working report it plainly; done, escalate and milestone replace it with their report copy.
 stamp=$(date +%s)-$$-$RANDOM
@@ -170,6 +189,47 @@ note() {
   printf '%s' "$t"
 }
 
+_claude_transcript_has_goal() { # <transcript-file> <goal-id>
+  local f=$1 ref=$2
+  [ -f "$f" ] && [ -r "$f" ] || return 1
+  grep -Fq "goals/$ref/brief.md" "$f" 2>/dev/null || return 1
+  # shellcheck disable=SC2016 # $needle is a jq variable, not a shell variable.
+  jq -nRe --arg needle "goals/$ref/brief.md" '
+    any(inputs | select(contains("\"goal_status\"")) | fromjson? | objects;
+      .type == "attachment" and .isSidechain != true
+      and (.attachment | type == "object" and .type == "goal_status" and .sentinel == true
+        and (.condition | type) == "string" and (.condition | contains($needle))))
+  ' "$f" >/dev/null 2>&1
+}
+
+# Verifies from Claude Code's own transcript that /goal took for this lane's brief.
+claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
+  local manifest=$1 ref=$2 session_id=${3:-} claude_cwd=${4:-} projects_dir workdir pdir prev_pdir='' f
+  projects_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
+  [ -d "$projects_dir" ] || return 1
+  if [ "$app" = 0 ] && [ -z "$session_id" ] && [ -r "${manifest%/*}/lane.json" ]; then
+    session_id=$(jq -r '.agent_session // empty' "${manifest%/*}/lane.json" 2>/dev/null) || session_id=
+  fi
+  if [[ $session_id =~ ^[A-Za-z0-9._-]+$ ]]; then
+    for f in "$projects_dir"/*/"$session_id.jsonl"; do
+      _claude_transcript_has_goal "$f" "$ref" && return 0
+    done
+  fi
+  workdir=$(jq -r '.workdir // empty' "$manifest" 2>/dev/null) || workdir=
+  for pdir in "$workdir" "$claude_cwd"; do
+    [ -n "$pdir" ] || continue
+    # shellcheck disable=SC2016 # $d is a jq variable, not a shell variable.
+    pdir=$(jq -rn --arg d "$pdir" '$d | gsub("[^A-Za-z0-9-]"; "-")')
+    [ "$pdir" != "$prev_pdir" ] || continue
+    prev_pdir=$pdir
+    [ -d "$projects_dir/$pdir" ] || continue
+    for f in "$projects_dir/$pdir"/*.jsonl; do
+      _claude_transcript_has_goal "$f" "$ref" && return 0
+    done
+  done
+  return 1
+}
+
 case $cmd in
   post|events|peers|wait-event)
     shift
@@ -179,6 +239,9 @@ case $cmd in
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
     ;;
   working) [ $# -eq 1 ] || die "$usage" ;;
+  coordinator)
+    [ $# -eq 1 ] || { [ $# -eq 2 ] && { [ "$2" = --quiet ] || [ "$2" = --rules ]; }; } || die "$usage"
+    ;;
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
@@ -204,12 +267,28 @@ if [ "$cmd" = goal ]; then
   [[ "$ref" =~ ^g\.[[:alnum:]]{12}$ ]] || die "invalid goal manifest reference on $lane"
   manifest=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn/goals/$ref/goal.json
   [ -r "$manifest" ] || die "goal manifest $ref is not readable for $lane"
+  claude_verified=0
+  if jq -e --argjson meta "$metadata" \
+    'select(.goal_id == $meta.goal_id and .goal_mode == $meta.goal_mode and (.objective | type) == "string" and .agent == "claude" and .goal_mode != "managed")' \
+    "$manifest" >/dev/null 2>&1; then
+    if [ "$app" = 1 ]; then
+      session_id=$(jq -r '.labels["claude.session"] // empty' <<<"$info" 2>/dev/null) || session_id=
+      claude_cwd=$(jq -r '.labels["claude.cwd"] // empty' <<<"$info" 2>/dev/null) || claude_cwd=
+    else
+      session_id=$(jq -r '(.result.agent.agent_session.value // .result.pane.agent_session.value) // empty' <<<"$info" 2>/dev/null) || session_id=
+      claude_cwd=
+    fi
+    if claude_goal_verified "$manifest" "$ref" "$session_id" "$claude_cwd"; then
+      claude_verified=1
+    fi
+  fi
   # Startup status only outranks the initial "working" state, not a lane's own report.
-  jq -e --argjson meta "$metadata" '
+  jq -e --argjson meta "$metadata" --argjson claude_verified "$claude_verified" '
     select(.goal_id == $meta.goal_id and .goal_mode == $meta.goal_mode and (.objective | type) == "string")
     | .goal_startup = ($meta.goal_startup // "unknown")
     | .goal_verification = (if .goal_mode == "managed" then "not_applicable"
         elif .goal_mode == "native" and .agent == "codex" and .goal_startup == "ready" then "verified"
+        elif .agent == "claude" and $claude_verified == 1 then "verified"
         else "unverified" end)
     | .goal_status = (if $meta.lane_state == "done" or $meta.lane_state == "escalated" then $meta.lane_state
         elif (.goal_startup == "pending" or .goal_startup == "failed" or .goal_startup == "blocked")
@@ -296,7 +375,7 @@ if [ "$cmd" = board ]; then
       [.result.agents[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
-        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
+        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
     addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
@@ -314,7 +393,12 @@ if [ "$cmd" = board ]; then
       [.[] | (.labels | if type == "object" then . else {} end) as $l
         | (.status | if type == "object" then . else {} end) as $st
         | select(($l.lane_of | s) == $c)
-        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s)}]' <<<"$gets")
+        | ((.state == "live") and (.argv | type) == "array" and (.argv | length) > 1
+            and (.foreground | type) == "object" and (.foreground.argv | type) == "array"
+            and (.foreground.argv | length) > 0
+            and (.foreground.argv == .argv
+              or ((.foreground.argv[0] // "" | split("/") | last // "" | ltrimstr("-")) != (.argv[0] // "" | split("/") | last // "")))) as $launch_live
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
 
@@ -326,10 +410,28 @@ if [ "$cmd" = board ]; then
     exit 0
   fi
 
+  unverified_ids=()
+  while IFS=$'\x1f' read -r gid sid ccwd; do
+    [[ $gid =~ ^g\.[[:alnum:]]{12}$ ]] || continue
+    gmanifest=$statedir/goals/$gid/goal.json
+    [ -r "$gmanifest" ] || continue
+    if jq -e '.agent == "claude" and .goal_mode != "managed"' "$gmanifest" >/dev/null 2>&1 &&
+      ! claude_goal_verified "$gmanifest" "$gid" "$sid" "$ccwd"; then
+      unverified_ids+=("$gid")
+    fi
+  done < <(jq -r '
+    .[]
+    | select(.lane_state == "working" and .goal_startup == "ready" and (.goal_id | type) == "string")
+    | [.goal_id, (.session_id // "" | gsub("[\r\n\u001f]"; "")), (.claude_cwd // "" | gsub("[\r\n\u001f]"; ""))]
+    | join("\u001f")
+  ' <<<"$lanes_json")
+  # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
+  unverified_json=$(jq -nc '$ARGS.positional' --args ${unverified_ids[@]+"${unverified_ids[@]}"})
+
   fmt='%-17s %-20s %-18s %-6s %s\n'
   # shellcheck disable=SC2059
   printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
-  jq -r '
+  jq -r --argjson unverified "$unverified_json" '
     def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ");
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
@@ -337,11 +439,11 @@ if [ "$cmd" = board ]; then
       | ($base | split("-")[0] // "") as $e
       | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end);
     map(
-      (epoch_of(.lane_report)) as $epoch
+      (epoch_of(.lane_report) // .created_at) as $epoch
       | (if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
          elif .lane_state == "escalated" then "needs-coordinator"
          elif .goal_startup == "pending" then "starting"
-         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null)) then "exited"
+         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
          elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
          elif .lane_state == "working" then "working"
          elif .lane_state == "done" then "done"
@@ -361,7 +463,8 @@ if [ "$cmd" = board ]; then
       | (if (.mode == "app") and ($status | IN("stopped","working","needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $rawnote
       | (($rawnote // "") | clean) as $n1
       | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
-      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $note
+      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $n3
+      | (if $status == "working" and (.goal_id | type) == "string" and (.goal_id | IN($unverified[])) then (if $n3 == "" then "(goal unverified)" else $n3 + "  (goal unverified)" end) else $n3 end) as $note
       | (.name // "" | clean) as $name
       | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at // "" | clean), age: $age, note: $note}
     )
@@ -375,6 +478,99 @@ if [ "$cmd" = board ]; then
   done
   "$here/lane-board.sh" summary "$coordinator" || true
   [ "$failed" = 0 ] || echo "$unread" >&2
+  exit 0
+fi
+
+if [ "$cmd" = coordinator ]; then
+  cmode=${2:-}
+  herdr_ok=0
+  if [ "$app" = 1 ]; then
+    herdr_ok=1
+    if ! hc label "$HC_TERMINAL_ID" lane_role=coordinator >/dev/null 2>&1; then
+      [ "$cmode" = --quiet ] || die "could not record lane_role=coordinator on $HC_TERMINAL_ID"
+    fi
+  elif [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    herdr_ok=1
+    if command -v herdr >/dev/null; then
+      if ! herdr pane report-metadata "$HERDR_PANE_ID" --source herdr-spawn-role --token lane_role=coordinator >/dev/null 2>&1; then
+        [ "$cmode" = --quiet ] || die "could not record lane_role=coordinator on $HERDR_PANE_ID"
+      fi
+    elif [ "$cmode" != --quiet ]; then
+      die "herdr is required"
+    fi
+  fi
+
+  coord_uuid='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+  coord_colors=(red blue green yellow purple orange pink cyan)
+  coord_fixed_color=orange
+  cid=$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | LC_ALL=C tr 'A-F' 'a-f')
+  [[ $cid =~ $coord_uuid ]] || cid=''
+
+  if [ "$herdr_ok" = 0 ]; then
+    if [ -z "$cid" ]; then
+      [ "$cmode" = --quiet ] && exit 0
+      die "not inside Herdr (neither HERDR_ENV=1 nor HC_TERMINAL_ID)"
+    fi
+    [ "$cmode" = --quiet ] || echo "lane.sh: warning: not inside Herdr; no terminal or pane was labeled" >&2
+  fi
+
+  coord_known_color() {
+    local c
+    for c in "${coord_colors[@]}"; do [ "$c" != "$1" ] || return 0; done
+    return 1
+  }
+  coord_transcript_color() {
+    local files=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1.jsonl")
+    [ "${#files[@]}" -eq 1 ] && [ -f "${files[0]}" ] && [ -r "${files[0]}" ] || return 0
+    jq -nRr --arg id "$1" '
+      reduce (inputs | select(contains("\"agent-color\"")) | fromjson? | objects
+        | select(.type == "agent-color" and .sessionId == $id)) as $row (""; $row.agentColor)
+    ' "${files[0]}" 2>/dev/null || true
+  }
+  coord_write_identity() { # <session-id> <file>
+    local repo color staged
+    # A linked worktree's common directory is the main repository's. Outside git, the working directory names it.
+    if ! repo=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || [[ $repo != /* ]]; then repo=$PWD; fi
+    repo=${repo%/.git}
+    repo=$(printf '%s' "${repo##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
+    repo=${repo#"${repo%%[!.-]*}"}
+    color=$(coord_transcript_color "$1")
+    coord_known_color "$color" || color=$coord_fixed_color
+    (
+      umask 077
+      mkdir -p "${2%/*}" || exit
+      staged=$(mktemp "$2.XXXXXXXX") || exit
+      # Never over an existing request: another call of this session may have written it meanwhile.
+      jq -n --arg sessionId "$1" --arg name "coord-${repo:-session}" --arg color "$color" \
+        '{$sessionId, $name, $color, done: false}' >"$staged" && mv -n -- "$staged" "$2"
+      rm -f -- "$staged"
+    )
+  }
+
+  if [ -n "$cid" ]; then
+    file=$statedir/identity/$cid.json
+    [ -e "$file" ] || coord_write_identity "$cid" "$file" 2>/dev/null || true
+    request=$(jq -ser --arg id "$cid" '
+      select(length == 1) | .[0] | select(.sessionId == $id)
+      | if .done == true then "done"
+        else "\(.name | strings | select(test("\\Acoord-[A-Za-z0-9._-]+\\z"))) \(.color | strings)" end
+    ' "$file" 2>/dev/null) || request=
+    if [ "$request" != 'done' ]; then
+      cname=${request%% *} ccolor=${request#* }
+      if ! coord_known_color "$ccolor"; then
+        echo "lane.sh: warning: no usable coordinator name and color request at $file. Tell the user now, once:" \
+          "they can type /rename and /color to set this session's name and color" >&2
+      else
+        echo "lane.sh: coordinator name $cname and color $ccolor requested for this session, not applied yet. Tell the user" \
+          "now, once: if this session's name and color have not changed when this turn ends, they can type /rename $cname" \
+          "and /color $ccolor, whichever it lacks" >&2
+      fi
+    fi
+  fi
+
+  if [ "$cmode" != --quiet ]; then
+    coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+  fi
   exit 0
 fi
 

@@ -151,6 +151,16 @@ deliver() {
   fi
 }
 
+board_root_ok() {
+  local LC_ALL=C
+  local d=$1 re='^/[A-Za-z0-9._/-]+$'
+  [[ $d =~ $re ]] || return 1
+  case $d in
+    */../*|*/..) return 1 ;;
+  esac
+  return 0
+}
+
 # Scans the coordinator's private peer board for undelivered dep-changed events, supersedes older duplicates,
 # expires stale or exited-target events (queueing one escalation for the coordinator), and delivers fresh
 # notices coalesced with " | " to idle/done target lanes without waking the coordinator.
@@ -160,9 +170,7 @@ deliver_peers() {
   local board=$board_base/$key
   [ -d "$board/events" ] || return 0
 
-  local LC_ALL=C
-  local re='^/[A-Za-z0-9._/-]+$'
-  [[ $board_base =~ $re ]] || return 0
+  board_root_ok "$board_base" || return 0
   [ -d "$board_base" ] && [ ! -L "$board_base" ] && [ -O "$board_base" ] &&
     [ -n "$(find "$board_base" -prune -perm 0700 -print 2>/dev/null)" ] || return 0
   [ -d "$board" ] && [ ! -L "$board" ] && [ -O "$board" ] &&
@@ -200,6 +208,7 @@ deliver_peers() {
     and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
     and (.expires_at == null or (.expires_at | type) == "number")
     and (.sha256 == null or ((.sha256 | type) == "string" and (.sha256 | no_ctl)))
+    and (.owner_free == null or (.owner_free | type) == "boolean")
   ))'
   if ! all_events=$(jq -sc "[.[] | $ev_filter]" "${ev_files[@]}" 2>/dev/null); then
     all_events=$({

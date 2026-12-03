@@ -461,7 +461,7 @@ test('resource locks: acquire, reject live holder, same-owner refresh, expired T
   const r1 = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'staging-db', '--ttl', '60', 'running migrations'], { env: envA, encoding: 'utf8' });
   assert.equal(r1.status, 0, r1.stderr);
   const target1 = await readlink(lockPath);
-  assert.match(target1, /^lane-a:\d+:60$/);
+  assert.match(target1, /^tA\|lane-a:\d+:60$/);
 
   // Lane B rejected while live, naming owner and remaining seconds
   const rB = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'staging-db', '--ttl', '60', 'want db'], { env: envB, encoding: 'utf8' });
@@ -478,7 +478,7 @@ test('resource locks: acquire, reject live holder, same-owner refresh, expired T
   const rRefresh = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'staging-db', '--ttl', '120', 'still running migrations'], { env: envA, encoding: 'utf8' });
   assert.equal(rRefresh.status, 0, rRefresh.stderr);
   const target2 = await readlink(lockPath);
-  assert.match(target2, /^lane-a:\d+:120$/);
+  assert.match(target2, /^tA\|lane-a:\d+:120$/);
 
   // Simulate expired lock via symlink with old timestamp
   await rm(lockPath);
@@ -487,7 +487,7 @@ test('resource locks: acquire, reject live holder, same-owner refresh, expired T
   // Lane B takes over expired lock
   const rTake = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'staging-db', '--ttl', '60', 'took over stale lock'], { env: envB, encoding: 'utf8' });
   assert.equal(rTake.status, 0, rTake.stderr);
-  assert.match(await readlink(lockPath), /^lane-b:\d+:60$/);
+  assert.match(await readlink(lockPath), /^tB\|lane-b:\d+:60$/);
 
   // Lane B frees its own lock
   const rFree = spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'staging-db', 'released'], { env: envB, encoding: 'utf8' });
@@ -1075,7 +1075,7 @@ test('lock refresh by current holder succeeds 7+ times with dedup=0 without cons
     const r = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'shared-port', '--ttl', String(ttl), `heartbeat ${i}`], { env: envA, encoding: 'utf8' });
     assert.equal(r.status, 0, `refresh ${i} failed: ${r.stderr}`);
     assert.match(r.stdout, new RegExp(`refreshed lock shared-port \\(${ttl}s\\)`));
-    assert.match(await readlink(lockPath), new RegExp(`^lane-a:\\d+:${ttl}$`));
+    assert.match(await readlink(lockPath), new RegExp(`^tA\\|lane-a:\\d+:${ttl}$`));
   }
 
   // Only 1 event file was written (initial acquire), leaving 4/5 budget remaining
@@ -1352,4 +1352,242 @@ test('event with trailing newline in id ("500-1-1\\n") is dropped by events, lan
 
   await delay(1500);
   assert.equal(readJsonLines(tui.promptsPath).length, 0, 'lanes-watch.sh must send 0 prompts for trailing-newline id');
+});
+
+test('HERDR_SPAWN_BOARD_DIR with .. segments is rejected across post, events, wait-event, and lanes-deliver --peer', async t => {
+  const { root, detail, laneEnv, coordEnv } = await setupApp(t);
+  for (const badDir of [`${root}/a/../b`, `${root}/foo/..`, '/..']) {
+    const rPost = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'r1', 'traversal', detail], {
+      env: laneEnv('tA', 'tCoord', { HERDR_SPAWN_BOARD_DIR: badDir }),
+      encoding: 'utf8',
+    });
+    assert.notEqual(rPost.status, 0, `post must reject ${badDir}`);
+    assert.match(rPost.stderr, /HERDR_SPAWN_BOARD_DIR/);
+
+    const rEv = spawnSync('bash', [laneSh, 'events'], {
+      env: coordEnv('tCoord', { HERDR_SPAWN_BOARD_DIR: badDir }),
+      encoding: 'utf8',
+    });
+    assert.notEqual(rEv.status, 0, `events must reject ${badDir}`);
+
+    const rDel = spawnSync('bash', [lanesDeliverSh, '--peer', 'tB', 'tCoord'], {
+      env: coordEnv('tCoord', { HERDR_SPAWN_BOARD_DIR: badDir }),
+      encoding: 'utf8',
+    });
+    assert.notEqual(rDel.status, 0, `lanes-deliver --peer must reject ${badDir}`);
+
+    const rBoard = spawnSync('bash', [laneSh, 'board'], {
+      env: coordEnv('tCoord', { HERDR_SPAWN_BOARD_DIR: badDir }),
+      encoding: 'utf8',
+    });
+    assert.equal(rBoard.status, 0, rBoard.stderr);
+    assert.doesNotMatch(rBoard.stdout, /^board:/m);
+  }
+});
+
+test('10-digit numeric --ttl, --timeout, budget, and dedup are rejected (9-digit bound, octal-safe)', async t => {
+  const { detail, laneEnv } = await setupApp(t);
+  const env = laneEnv('tA');
+
+  // 10-digit --ttl rejected
+  assert.notEqual(spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'db1', '--ttl', '1000000000', 'too large'], { env, encoding: 'utf8' }).status, 0);
+  // 10-digit --timeout rejected
+  assert.notEqual(spawnSync('bash', [laneSh, 'wait-event', '--type', 'artifact-ready', '--ref', 'r1', '--timeout', '1000000000'], { env, encoding: 'utf8' }).status, 0);
+  // 10-digit HERDR_SPAWN_PEER_BUDGET rejected
+  assert.notEqual(spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'r1', 'big budget', detail], {
+    env: laneEnv('tA', 'tCoord', { HERDR_SPAWN_PEER_BUDGET: '1000000000' }),
+    encoding: 'utf8',
+  }).status, 0);
+  // 10-digit HERDR_SPAWN_PEER_DEDUP_SEC rejected
+  assert.notEqual(spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'r1', 'big dedup', detail], {
+    env: laneEnv('tA', 'tCoord', { HERDR_SPAWN_PEER_DEDUP_SEC: '1000000000' }),
+    encoding: 'utf8',
+  }).status, 0);
+
+  // Leading-zero decimal ("08") is handled safely in base-10 without octal error
+  const rOctalSafe = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'db-oct', '--ttl', '08', 'octal safe'], {
+    env: laneEnv('tA', 'tCoord', { HERDR_SPAWN_PEER_BUDGET: '08', HERDR_SPAWN_PEER_DEDUP_SEC: '09' }),
+    encoding: 'utf8',
+  });
+  assert.equal(rOctalSafe.status, 0, rOctalSafe.stderr);
+});
+
+test('lock ownership is keyed by immutable from_addr so reused lane name cannot steal or refresh live lock', async t => {
+  const { boardDir, laneEnv, setDb } = await setupApp(t);
+  await setDb(db => {
+    db.terminals.tA2 = {
+      address: 'tA2', parent: 'tCoord', name: 'lane-a', state: 'live',
+      status: { state: 'working' }, labels: { lane_of: 'tCoord', lane_mode: 'unit', lane_state: 'working' },
+    };
+  });
+  const lockPath = join(boardDir, 'tCoord', 'locks', 'shared-db');
+
+  // tA (name lane-a) acquires lock
+  const rAcq = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'shared-db', '--ttl', '60', 'tA holds'], {
+    env: laneEnv('tA'),
+    encoding: 'utf8',
+  });
+  assert.equal(rAcq.status, 0, rAcq.stderr);
+  assert.match(await readlink(lockPath), /^tA\|lane-a:\d+:60$/);
+
+  // tA2 (also named lane-a) cannot refresh/steal tA's live lock
+  const rSteal = spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'shared-db', '--ttl', '120', 'tA2 steal'], {
+    env: laneEnv('tA2'),
+    encoding: 'utf8',
+  });
+  assert.notEqual(rSteal.status, 0, 'tA2 must not refresh or steal tA live lock');
+  assert.match(rSteal.stderr, /locked by lane-a/);
+  assert.match(rSteal.stderr, /\d+s remaining/);
+  assert.match(await readlink(lockPath), /^tA\|lane-a:\d+:60$/);
+
+  // tA2 cannot free tA's live lock
+  const rStealFree = spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'shared-db', 'tA2 free'], {
+    env: laneEnv('tA2'),
+    encoding: 'utf8',
+  });
+  assert.notEqual(rStealFree.status, 0, 'tA2 must not free tA live lock');
+  assert.match(rStealFree.stderr, /locked by lane-a/);
+  assert.match(rStealFree.stderr, /\d+s remaining/);
+});
+
+test('non-owner resource-free of expired lock succeeds under normal budget while owner resource-free stays budget-exempt', async t => {
+  const { boardDir, detail, laneEnv } = await setupApp(t);
+  const envA = laneEnv('tA', 'tCoord', { HERDR_SPAWN_PEER_BUDGET: '1' });
+  const envB = laneEnv('tB', 'tCoord', { HERDR_SPAWN_PEER_BUDGET: '1' });
+  const lock1 = join(boardDir, 'tCoord', 'locks', 'exp-db1');
+  const lock2 = join(boardDir, 'tCoord', 'locks', 'exp-db2');
+
+  // tA acquires lock1 (uses 1/1 budget for tA)
+  assert.equal(spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'exp-db1', '--ttl', '60', 'tA locks'], { env: envA, encoding: 'utf8' }).status, 0);
+  // Simulate lock1 expiry
+  await rm(lock1);
+  await symlink('tA|lane-a:1000:10', lock1);
+
+  // Non-owner tB frees expired lock1 -> succeeds (uses 1/1 of tB's budget) and writes owner_free: false
+  const rNonOwnerFree = spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'exp-db1', 'cleanup expired'], { env: envB, encoding: 'utf8' });
+  assert.equal(rNonOwnerFree.status, 0, rNonOwnerFree.stderr);
+  await assert.rejects(() => lstat(lock1), 'expired lock1 must be removed');
+
+  const evDir = join(boardDir, 'tCoord', 'events');
+  const evs = await Promise.all((await readdir(evDir)).filter(f => f.endsWith('.json')).map(async f => JSON.parse(await readFile(join(evDir, f), 'utf8'))));
+  const nonOwnerEv = evs.find(e => e.type === 'resource-free' && e.ref === 'exp-db1');
+  assert.ok(nonOwnerEv, 'resource-free event must be recorded');
+  assert.equal(nonOwnerEv.owner_free, false);
+
+  // tB's budget is now exhausted (1/1): freeing another expired lock2 fails and leaves lock2 intact
+  await symlink('tA|lane-a:1000:10', lock2);
+  const rOverBudget = spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'exp-db2', 'over budget cleanup'], { env: envB, encoding: 'utf8' });
+  assert.notEqual(rOverBudget.status, 0, 'non-owner expired free must fail when budget is exhausted');
+  assert.match(rOverBudget.stderr, /peer post budget exhausted \(1\/1\)/);
+  assert.equal(await readlink(lock2), 'tA|lane-a:1000:10', 'lock2 must remain when non-owner free fails budget check');
+
+  // tB also cannot post another event because the non-owner free counted toward budget
+  const rPostOver = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'r-over', 'over', detail], { env: envB, encoding: 'utf8' });
+  assert.notEqual(rPostOver.status, 0);
+
+  // Meanwhile, owner tA (whose budget is also 1/1 exhausted) CAN free its own lock2 (budget-exempt, owner_free: true)
+  const rOwnerFree = spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'exp-db2', 'owner free'], { env: envA, encoding: 'utf8' });
+  assert.equal(rOwnerFree.status, 0, rOwnerFree.stderr);
+  await assert.rejects(() => lstat(lock2), 'owner free must remove lock2');
+  const evs2 = await Promise.all((await readdir(evDir)).filter(f => f.endsWith('.json')).map(async f => JSON.parse(await readFile(join(evDir, f), 'utf8'))));
+  const ownerEv = evs2.find(e => e.type === 'resource-free' && e.ref === 'exp-db2');
+  assert.ok(ownerEv);
+  assert.equal(ownerEv.owner_free, true);
+});
+
+test('wait-event --poll 0.1 --type resource-free ignores stale free while re-locked and returns new free once released', async t => {
+  const { laneEnv } = await setupApp(t);
+  const envA = laneEnv('tA');
+  const envB = laneEnv('tB');
+
+  // Invalid --poll rejected
+  assert.notEqual(spawnSync('bash', [laneSh, 'wait-event', '--type', 'resource-free', '--ref', 'db-cycle', '--poll', '0', '--timeout', '1'], { env: envB, encoding: 'utf8' }).status, 0);
+  assert.notEqual(spawnSync('bash', [laneSh, 'wait-event', '--type', 'resource-free', '--ref', 'db-cycle', '--poll', '0.1234', '--timeout', '1'], { env: envB, encoding: 'utf8' }).status, 0);
+
+  // Cycle 1: acquire and release (produces earlier resource-free event)
+  assert.equal(spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'db-cycle', '--ttl', '60', 'lock 1'], { env: envA, encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'db-cycle', 'free 1'], { env: envA, encoding: 'utf8' }).status, 0);
+
+  // Cycle 2: re-acquire lock
+  assert.equal(spawnSync('bash', [laneSh, 'post', 'resource-lock', '--ref', 'db-cycle', '--ttl', '60', 'lock 2'], { env: envA, encoding: 'utf8' }).status, 0);
+
+  // Start waiting for resource-free: must NOT return stale 'free 1' while actively locked
+  const waiter = run('bash', [laneSh, 'wait-event', '--poll', '0.1', '--type', 'resource-free', '--ref', 'db-cycle', '--timeout', '5'], { env: envB });
+  let resolvedEarly = false;
+  waiter.then(() => { resolvedEarly = true; }, () => {});
+  await delay(400);
+  assert.equal(resolvedEarly, false, 'wait-event must ignore stale resource-free while resource is actively re-locked');
+
+  // Release cycle 2 lock -> waiter returns the new 'free 2' event
+  assert.equal(spawnSync('bash', [laneSh, 'post', 'resource-free', '--ref', 'db-cycle', 'free 2'], { env: envA, encoding: 'utf8' }).status, 0);
+  const res = await waiter;
+  const matched = JSON.parse(res.stdout.trim());
+  assert.equal(matched.type, 'resource-free');
+  assert.equal(matched.ref, 'db-cycle');
+  assert.equal(matched.summary, 'free 2');
+});
+
+test('App-mode post, events, peers, and wait-event resolve lane_of from hc get labels when LANE_COORDINATOR is unset', async t => {
+  const { detail, laneEnv } = await setupApp(t);
+  const envA = laneEnv('tA');
+  delete envA.LANE_COORDINATOR;
+  delete envA.LANE_MODE;
+  const envB = laneEnv('tB');
+  delete envB.LANE_COORDINATOR;
+  delete envB.LANE_MODE;
+
+  // post resolves LANE_COORDINATOR & LANE_MODE from hc get labels
+  const rPost = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'app-recover', 'recovered post', detail], { env: envA, encoding: 'utf8' });
+  assert.equal(rPost.status, 0, rPost.stderr);
+
+  // events from lane-b without LANE_COORDINATOR sees lane-a's event under tCoord
+  const rEvents = spawnSync('bash', [laneSh, 'events'], { env: envB, encoding: 'utf8' });
+  assert.equal(rEvents.status, 0, rEvents.stderr);
+  assert.match(rEvents.stdout, /app-recover/);
+
+  // peers from lane-b without LANE_COORDINATOR resolves tCoord and lists lane-a
+  const rPeers = spawnSync('bash', [laneSh, 'peers'], { env: envB, encoding: 'utf8' });
+  assert.equal(rPeers.status, 0, rPeers.stderr);
+  assert.deepEqual(rPeers.stdout.trim().split('\n'), ['lane-a']);
+
+  // wait-event from lane-b without LANE_COORDINATOR finds app-recover under tCoord
+  const rWait = spawnSync('bash', [laneSh, 'wait-event', '--type', 'artifact-ready', '--ref', 'app-recover', '--timeout', '2'], { env: envB, encoding: 'utf8' });
+  assert.equal(rWait.status, 0, rWait.stderr);
+  assert.equal(JSON.parse(rWait.stdout.trim()).ref, 'app-recover');
+
+  // Coordinator terminal (no lane_of label) running post with LANE_COORDINATOR unset must die
+  const envCoordNoLane = laneEnv('tCoord');
+  delete envCoordNoLane.LANE_COORDINATOR;
+  const rCoordPost = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'no-lane', 'should fail', detail], { env: envCoordNoLane, encoding: 'utf8' });
+  assert.notEqual(rCoordPost.status, 0, 'post without lane_of label must fail');
+});
+
+test('HERDR_SPAWN_DEDUP_WINDOW env fallback applies when HERDR_SPAWN_PEER_DEDUP_SEC is unset', async t => {
+  const { boardDir, detail, laneEnv } = await setupApp(t);
+  const env1 = laneEnv('tA', 'tCoord', { HERDR_SPAWN_DEDUP_WINDOW: '60' });
+  delete env1.HERDR_SPAWN_PEER_DEDUP_SEC;
+
+  // First post writes event
+  const r1 = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'dedup-alias', 'same summary', detail], { env: env1, encoding: 'utf8' });
+  assert.equal(r1.status, 0, r1.stderr);
+
+  // Backdate event ts by 10s so it is inside window=60 but outside window=2
+  const evDir = join(boardDir, 'tCoord', 'events');
+  const [evFile] = (await readdir(evDir)).filter(f => f.endsWith('.json'));
+  const ev = JSON.parse(await readFile(join(evDir, evFile), 'utf8'));
+  ev.ts = Math.floor(Date.now() / 1000) - 10;
+  await writeFile(join(evDir, evFile), JSON.stringify(ev), { mode: 0o600 });
+
+  // With HERDR_SPAWN_DEDUP_WINDOW=60, identical post is skipped as duplicate
+  const rDup = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'dedup-alias', 'same summary', detail], { env: env1, encoding: 'utf8' });
+  assert.equal(rDup.status, 0, rDup.stderr);
+  assert.match(rDup.stdout, /duplicate event skipped/);
+
+  // With HERDR_SPAWN_DEDUP_WINDOW=2 (and HERDR_SPAWN_PEER_DEDUP_SEC unset), 10s-old event is outside window so post succeeds
+  const env2 = laneEnv('tA', 'tCoord', { HERDR_SPAWN_DEDUP_WINDOW: '2' });
+  delete env2.HERDR_SPAWN_PEER_DEDUP_SEC;
+  const rFresh = spawnSync('bash', [laneSh, 'post', 'artifact-ready', '--ref', 'dedup-alias', 'same summary', detail], { env: env2, encoding: 'utf8' });
+  assert.equal(rFresh.status, 0, rFresh.stderr);
+  assert.doesNotMatch(rFresh.stdout, /duplicate event skipped/);
+  assert.equal((await readdir(evDir)).filter(f => f.endsWith('.json')).length, 2);
 });

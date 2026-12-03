@@ -4,7 +4,7 @@
 #   lane-board.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" [<detail-file>]
 #   lane-board.sh events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>]
 #   lane-board.sh peers [--coordinator <id>]
-#   lane-board.sh wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--coordinator <id>]
+#   lane-board.sh wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>]
 #   lane-board.sh summary <coordinator>
 set -euo pipefail
 
@@ -31,11 +31,95 @@ coord_key_of() {
   printf '%s' "${c//[!A-Za-z0-9_-]/_}"
 }
 
-validate_base_dir() {
+board_root_ok() {
   local LC_ALL=C
-  local re='^/[A-Za-z0-9._/-]+$'
-  [[ $base_dir =~ $re ]] ||
-    die "HERDR_SPAWN_BOARD_DIR must be an absolute path of letters, digits and . _ - /: $base_dir"
+  local d=$1 re='^/[A-Za-z0-9._/-]+$'
+  [[ $d =~ $re ]] || return 1
+  case $d in
+    */../*|*/..) return 1 ;;
+  esac
+  return 0
+}
+
+validate_base_dir() {
+  board_root_ok "$base_dir" ||
+    die "HERDR_SPAWN_BOARD_DIR must be an absolute path without '..' segments, using letters, digits and . _ - /: $base_dir"
+}
+
+_cleanup_files=()
+_reclaim_dir=''
+_post_cleanup() {
+  local f
+  for f in ${_cleanup_files[@]+"${_cleanup_files[@]}"}; do
+    [ -n "$f" ] && rm -f -- "$f" 2>/dev/null || true
+  done
+  if [ -n "$_reclaim_dir" ]; then
+    rmdir -- "$_reclaim_dir" 2>/dev/null || true
+    _reclaim_dir=''
+  fi
+}
+
+acquire_reclaim_guard() { # <guard-dir>
+  local g=$1 i=0
+  while ! mkdir -- "$g" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || return 1
+    if [ -d "$g" ] && [ ! -L "$g" ] &&
+      [ -n "$(find "$g" -maxdepth 0 -mmin +1 -print 2>/dev/null)" ]; then
+      rmdir -- "$g" 2>/dev/null || true
+    fi
+    sleep 0.05
+  done
+  _reclaim_dir=$g
+  return 0
+}
+
+release_reclaim_guard() {
+  if [ -n "$_reclaim_dir" ]; then
+    rmdir -- "$_reclaim_dir" 2>/dev/null || true
+    _reclaim_dir=''
+  fi
+}
+
+# Parses "<addr>|<name>:<ts>:<ttl>" (or legacy "<name>:<ts>:<ttl>") into _lk_* globals.
+_lk_addr='' _lk_name='' _lk_ts='' _lk_ttl=''
+parse_lock_target() {
+  local target=$1 rest owner_part
+  _lk_addr='' _lk_name='' _lk_ts='' _lk_ttl=''
+  [[ $target == *:*:* ]] || return 1
+  _lk_ttl=${target##*:}
+  rest=${target%:*}
+  _lk_ts=${rest##*:}
+  owner_part=${rest%:*}
+  if [[ $owner_part == *'|'* ]]; then
+    _lk_addr=${owner_part%%|*}
+    _lk_name=${owner_part#*|}
+  else
+    _lk_addr=''
+    _lk_name=$owner_part
+  fi
+  return 0
+}
+
+lock_is_expired() { # <ts> <ttl> <now>
+  local ts=$1 lttl=$2 cur=$3
+  local ts_re='^[0-9]{1,12}$' num9_re='^[0-9]{1,9}$'
+  [[ $ts =~ $ts_re ]] && [[ $lttl =~ $num9_re ]] || return 1
+  ts=$((10#$ts))
+  lttl=$((10#$lttl))
+  [ "$cur" -ge $((ts + lttl)) ]
+}
+
+lock_remaining() { # <ts> <ttl> <now>
+  local ts=$1 lttl=$2 cur=$3 rem=0
+  local ts_re='^[0-9]{1,12}$' num9_re='^[0-9]{1,9}$'
+  if [[ $ts =~ $ts_re ]] && [[ $lttl =~ $num9_re ]]; then
+    ts=$((10#$ts))
+    lttl=$((10#$lttl))
+    rem=$((ts + lttl - cur))
+    [ "$rem" -gt 0 ] || rem=0
+  fi
+  printf '%s' "$rem"
 }
 
 is_private_dir() {
@@ -172,6 +256,7 @@ read_events_json() {
     and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
     and (.expires_at == null or (.expires_at | type) == "number")
     and (.sha256 == null or ((.sha256 | type) == "string" and (.sha256 | no_ctl)))
+    and (.owner_free == null or (.owner_free | type) == "boolean")
   ))'
   if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
     return 0
@@ -201,8 +286,18 @@ resolve_coordinator() {
     printf '%s' "$LANE_COORDINATOR"
     return 0
   fi
+  local of_re='^[A-Za-z0-9][A-Za-z0-9_:.-]*$'
   if [ "$app" = 1 ]; then
     [ -n "${HC_TERMINAL_ID:-}" ] || die "cannot determine coordinator (pass --coordinator or set LANE_COORDINATOR / HC_TERMINAL_ID)"
+    local self_term=$HC_TERMINAL_ID
+    info=$(unset HC_TERMINAL_ID; hc get "$self_term" --json 2>/dev/null) || info=
+    if [ -n "$info" ]; then
+      of=$(jq -r '.labels.lane_of // empty' <<<"$info" 2>/dev/null) || of=
+      if [ -n "$of" ] && match_re_c "$of" "$of_re"; then
+        printf '%s' "$of"
+        return 0
+      fi
+    fi
     printf '%s' "$HC_TERMINAL_ID"
     return 0
   fi
@@ -210,7 +305,7 @@ resolve_coordinator() {
   info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info=
   if [ -n "$info" ]; then
     of=$(jq -r '.result.agent.tokens.lane_of // empty' <<<"$info" 2>/dev/null) || of=
-    if [ -n "$of" ]; then
+    if [ -n "$of" ] && match_re_c "$of" "$of_re"; then
       printf '%s' "$of"
       return 0
     fi
@@ -305,16 +400,13 @@ cmd_post() {
   fi
   if [ -n "$detail_file" ]; then
     [ -f "$detail_file" ] && [ -r "$detail_file" ] || die "detail file is not a readable regular file: $detail_file"
-    [ -s "$detail_file" ] || die "detail file is empty: $detail_file"
-    local size
-    size=$(wc -c <"$detail_file") || die "could not read detail file: $detail_file"
-    size=$(printf '%s' "$size" | tr -d '[:space:]')
-    [ "$size" -le 262144 ] || die "detail file is larger than 262144 bytes: $detail_file"
   fi
 
+  local num9_re='^[0-9]{1,9}$'
   if [ "$has_ttl" = 1 ]; then
-    local ttl_re='^[1-9][0-9]*$'
-    [[ $ttl =~ $ttl_re ]] || die "--ttl must be a positive integer: $ttl"
+    [[ $ttl =~ $num9_re ]] || die "--ttl must be a positive integer (1 to 999999999): $ttl"
+    ttl=$((10#$ttl))
+    [ "$ttl" -gt 0 ] || die "--ttl must be a positive integer: $ttl"
   else
     case $ev_type in
       dep-changed) ttl=900 ;;
@@ -332,14 +424,14 @@ cmd_post() {
       die "--to target '$to' is invalid (must match ^[a-z][a-z0-9_-]{0,31}$; wildcards are forbidden)"
   fi
 
+  local of_re='^[A-Za-z0-9][A-Za-z0-9_:.-]*$'
   # In TUI mode, fall back to reading pane tokens if LANE_* was lost after a Herdr restart.
   if [ "$app" = 0 ] && { [ -z "${LANE_COORDINATOR:-}" ] || [ -z "${LANE_MODE:-}" ]; } && [ -n "${HERDR_PANE_ID:-}" ]; then
     local pinfo of pmode
     pinfo=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || pinfo=
     if [ -n "$pinfo" ]; then
       read -r of pmode < <(jq -r '.result.agent | "\(.tokens.lane_of // "-") \(.tokens.lane_mode // "-")"' <<<"$pinfo") || of=-
-      local of_re='^[A-Za-z0-9][A-Za-z0-9_:.-]*$'
-      if [[ $of =~ $of_re ]] && { [ "$pmode" = unit ] || [ "$pmode" = driver ]; }; then
+      if match_re_c "$of" "$of_re" && { [ "$pmode" = unit ] || [ "$pmode" = driver ]; }; then
         LANE_COORDINATOR=$of
         LANE_MODE=$pmode
       fi
@@ -349,11 +441,26 @@ cmd_post() {
   local from_addr from sinfo from_re='^[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}$'
   if [ "$app" = 1 ]; then
     : "${HC_TERMINAL_ID:?lane.sh post runs inside a lane: HC_TERMINAL_ID is not set}"
-    : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
-    : "${LANE_MODE:?lane.sh post runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
     from_addr=$HC_TERMINAL_ID
     ! has_cntrl "$from_addr" || die "sender address contains control characters"
+    [[ $from_addr != *'|'* ]] || die "sender address must not contain '|'"
     sinfo=$(unset HC_TERMINAL_ID; hc get "$from_addr" --json 2>/dev/null) || sinfo='{}'
+    if [ -z "${LANE_COORDINATOR:-}" ]; then
+      local app_of
+      app_of=$(jq -r '.labels.lane_of // empty' <<<"$sinfo" 2>/dev/null) || app_of=
+      if [ -n "$app_of" ] && match_re_c "$app_of" "$of_re"; then
+        LANE_COORDINATOR=$app_of
+      fi
+    fi
+    if [ -z "${LANE_MODE:-}" ]; then
+      local app_mode
+      app_mode=$(jq -r '.labels.lane_mode // empty' <<<"$sinfo" 2>/dev/null) || app_mode=
+      if [ "$app_mode" = unit ] || [ "$app_mode" = driver ]; then
+        LANE_MODE=$app_mode
+      fi
+    fi
+    : "${LANE_COORDINATOR:?lane.sh post runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
+    : "${LANE_MODE:?lane.sh post runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
     from=$(jq -r '.name // empty' <<<"$sinfo" 2>/dev/null) || from=
     if [ -z "$from" ] || ! match_re_c "$from" "$from_re"; then
       from=$from_addr
@@ -364,6 +471,7 @@ cmd_post() {
     : "${LANE_MODE:?lane.sh post runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
     from_addr=$HERDR_PANE_ID
     ! has_cntrl "$from_addr" || die "sender address contains control characters"
+    [[ $from_addr != *'|'* ]] || die "sender address must not contain '|'"
     sinfo=$(herdr agent get "$from_addr" 2>/dev/null) || sinfo='{}'
     from=$(jq -r '.result.agent.name // empty' <<<"$sinfo" 2>/dev/null) || from=
     if [ -z "$from" ] || ! match_re_c "$from" "$from_re"; then
@@ -392,50 +500,58 @@ cmd_post() {
     fi
   fi
 
-  local dedup_sec=${HERDR_SPAWN_PEER_DEDUP_SEC:-120}
+  local dedup_sec=${HERDR_SPAWN_PEER_DEDUP_SEC:-${HERDR_SPAWN_DEDUP_WINDOW:-120}}
   local budget=${HERDR_SPAWN_PEER_BUDGET:-5}
-  local num_re='^[0-9]+$'
-  [[ $dedup_sec =~ $num_re ]] || die "HERDR_SPAWN_PEER_DEDUP_SEC must be a non-negative integer"
-  [[ $budget =~ $num_re ]] || die "HERDR_SPAWN_PEER_BUDGET must be a non-negative integer"
+  [[ $dedup_sec =~ $num9_re ]] || die "HERDR_SPAWN_PEER_DEDUP_SEC must be a non-negative integer (up to 9 digits)"
+  [[ $budget =~ $num9_re ]] || die "HERDR_SPAWN_PEER_BUDGET must be a non-negative integer (up to 9 digits)"
+  dedup_sec=$((10#$dedup_sec))
+  budget=$((10#$budget))
 
   local ckey board
   ckey=$(coord_key_of "$LANE_COORDINATOR")
   board=$base_dir/$ckey
   ensure_board_dirs "$board"
+  trap _post_cleanup EXIT
 
-  local now sha256 existing
+  local now id sha256 existing tmp_payload=''
   now=$(date +%s)
+  printf -v id '%s-%06d-%05d' "$now" "$$" "$RANDOM"
   if [ -n "$detail_file" ]; then
-    sha256=$(hash_file "$detail_file")
+    tmp_payload="$board/payloads/.tmp-$id.md"
+    _cleanup_files+=("$tmp_payload")
+    (umask 077; cp -- "$detail_file" "$tmp_payload") 2>/dev/null || die "could not copy detail file to $tmp_payload"
+    chmod 600 -- "$tmp_payload" 2>/dev/null || die "could not restrict payload copy to mode 600: $tmp_payload"
+    local size
+    size=$(wc -c <"$tmp_payload") || die "could not read detail file: $detail_file"
+    size=$(printf '%s' "$size" | tr -d '[:space:]')
+    [ "$size" -gt 0 ] || die "detail file is empty: $detail_file"
+    [ "$size" -le 262144 ] || die "detail file is larger than 262144 bytes: $detail_file"
+    sha256=$(hash_file "$tmp_payload")
   else
     sha256=$(hash_string "$ev_type|$ref|$summary")
   fi
   existing=$(read_events_json "$board/events")
 
-  # Same-owner lock refresh: atomically refresh lease without writing a new event or consuming budget.
-  local lock="$board/locks/$ref" cur_target lock_ttl rest locked_at owner tmp_lock
+  # Same-owner lock refresh: atomically refresh lease by immutable from_addr without writing an event or consuming budget.
+  local lock="$board/locks/$ref" reclaim_guard="$board/locks/.reclaim-$ref"
+  local lock_val="${from_addr}|${from}:${now}:${ttl}"
+  local cur_target tmp_lock
   if [ "$ev_type" = resource-lock ] && [ -L "$lock" ]; then
     cur_target=$(readlink "$lock" 2>/dev/null || true)
-    if [ -n "$cur_target" ]; then
-      rest=${cur_target%:*}
-      owner=${rest%:*}
-      if [ "$owner" = "$from" ]; then
+    if [ -n "$cur_target" ] && parse_lock_target "$cur_target" && [ -n "$_lk_addr" ] && [ "$_lk_addr" = "$from_addr" ]; then
+      acquire_reclaim_guard "$reclaim_guard" || die "could not acquire lock guard for '$ref'"
+      cur_target=$(readlink "$lock" 2>/dev/null || true)
+      if [ -L "$lock" ] && [ -n "$cur_target" ] && parse_lock_target "$cur_target" && [ -n "$_lk_addr" ] && [ "$_lk_addr" = "$from_addr" ]; then
         tmp_lock="$board/locks/.tmp.$ref.$$.$RANDOM"
-        ln -s "$from:$now:$ttl" "$tmp_lock" 2>/dev/null || die "could not refresh lock '$ref'"
-        mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; die "could not refresh lock '$ref'"; }
+        _cleanup_files+=("$tmp_lock")
+        ln -s "$lock_val" "$tmp_lock" 2>/dev/null || { release_reclaim_guard; die "could not refresh lock '$ref'"; }
+        mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; release_reclaim_guard; die "could not refresh lock '$ref'"; }
+        release_reclaim_guard
         printf 'lane.sh: refreshed lock %s (%ss)\n' "$ref" "$ttl"
         exit 0
       fi
+      release_reclaim_guard
     fi
-  fi
-
-  # Resource-free: validate ownership first (never silently skipped as a duplicate while lock is held).
-  if [ "$ev_type" = resource-free ]; then
-    [ -L "$lock" ] || die "resource '$ref' is not locked"
-    cur_target=$(readlink "$lock" 2>/dev/null) || die "could not read lock '$ref'"
-    rest=${cur_target%:*}
-    owner=${rest%:*}
-    [ "$owner" = "$from" ] || die "resource '$ref' is locked by $owner, not $from"
   fi
 
   # Dedup check: matching (from, to, type, ref, sha256) within dedup_sec is an idempotent no-op.
@@ -454,53 +570,111 @@ cmd_post() {
     exit 0
   fi
 
-  # Budget check scoped by from_addr (resource-free is exempt so a lane can always release its own lock).
+  # Budget check scoped by from_addr (owner resource-free is exempt; non-owner expired free counts).
   if [ "$ev_type" != resource-free ]; then
     local used
-    used=$(jq -r --arg from_addr "$from_addr" '[.[] | select(.from_addr == $from_addr and .type != "resource-free")] | length' <<<"$existing")
+    used=$(jq -r --arg from_addr "$from_addr" '[.[] | select(.from_addr == $from_addr and (.type != "resource-free" or .owner_free == false))] | length' <<<"$existing")
     if [ "$used" -ge "$budget" ]; then
       die "peer post budget exhausted ($used/$budget); use lane.sh escalate to notify your coordinator"
     fi
   fi
 
-  # Resource lock acquire / refresh / stale takeover / release.
-  if [ "$ev_type" = resource-lock ]; then
-    if ! ln -s "$from:$now:$ttl" "$lock" 2>/dev/null; then
-      [ -L "$lock" ] || die "lock path is not a symlink: $lock"
-      cur_target=$(readlink "$lock" 2>/dev/null) || die "could not read lock '$ref'"
-      lock_ttl=${cur_target##*:}
-      rest=${cur_target%:*}
-      locked_at=${rest##*:}
-      owner=${rest%:*}
-      if [ "$owner" = "$from" ]; then
-        tmp_lock="$board/locks/.tmp.$ref.$$.$RANDOM"
-        ln -s "$from:$now:$ttl" "$tmp_lock" 2>/dev/null || die "could not refresh lock '$ref'"
-        mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; die "could not refresh lock '$ref'"; }
-      elif [[ $locked_at =~ $num_re ]] && [[ $lock_ttl =~ $num_re ]] && [ "$now" -ge $((locked_at + lock_ttl)) ]; then
-        if [ "$(readlink "$lock" 2>/dev/null || true)" = "$cur_target" ]; then
-          rm -f "$lock" 2>/dev/null || true
+  local lock_action='' lock_ours='' lock_prev='' owner_free_json=null
+  _rollback_lock() {
+    [ -n "$lock_action" ] || return 0
+    if acquire_reclaim_guard "$reclaim_guard"; then
+      if [ "$lock_action" = create ]; then
+        if [ -L "$lock" ] && [ "$(readlink "$lock" 2>/dev/null || true)" = "$lock_ours" ]; then
+          rm -f -- "$lock" 2>/dev/null || true
         fi
-        if ! ln -s "$from:$now:$ttl" "$lock" 2>/dev/null; then
+      elif [ "$lock_action" = free ]; then
+        if [ -n "$lock_prev" ]; then
+          ln -s "$lock_prev" "$lock" 2>/dev/null || true
+        fi
+      fi
+      release_reclaim_guard
+    fi
+    lock_action=''
+  }
+
+  # Resource lock acquire / refresh / stale takeover / release under reclaim guard.
+  if [ "$ev_type" = resource-lock ]; then
+    if ln -s "$lock_val" "$lock" 2>/dev/null; then
+      lock_action=create
+      lock_ours=$lock_val
+    else
+      acquire_reclaim_guard "$reclaim_guard" || die "could not acquire lock guard for '$ref'"
+      if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
+        if ln -s "$lock_val" "$lock" 2>/dev/null; then
+          lock_action=create
+          lock_ours=$lock_val
+          release_reclaim_guard
+        else
+          release_reclaim_guard
           die "resource '$ref' was acquired concurrently by another lane"
         fi
       else
-        local rem=0
-        if [[ $locked_at =~ $num_re ]] && [[ $lock_ttl =~ $num_re ]]; then
-          rem=$((locked_at + lock_ttl - now))
+        [ -L "$lock" ] || { release_reclaim_guard; die "lock path is not a symlink: $lock"; }
+        cur_target=$(readlink "$lock" 2>/dev/null) || { release_reclaim_guard; die "could not read lock '$ref'"; }
+        parse_lock_target "$cur_target" || true
+        if [ -n "$_lk_addr" ] && [ "$_lk_addr" = "$from_addr" ]; then
+          tmp_lock="$board/locks/.tmp.$ref.$$.$RANDOM"
+          _cleanup_files+=("$tmp_lock")
+          ln -s "$lock_val" "$tmp_lock" 2>/dev/null || { release_reclaim_guard; die "could not refresh lock '$ref'"; }
+          mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; release_reclaim_guard; die "could not refresh lock '$ref'"; }
+          release_reclaim_guard
+          printf 'lane.sh: refreshed lock %s (%ss)\n' "$ref" "$ttl"
+          exit 0
+        elif lock_is_expired "$_lk_ts" "$_lk_ttl" "$now"; then
+          rm -f "$lock" 2>/dev/null || { release_reclaim_guard; die "could not reclaim expired lock '$ref'"; }
+          if ln -s "$lock_val" "$lock" 2>/dev/null; then
+            lock_action=create
+            lock_ours=$lock_val
+            release_reclaim_guard
+          else
+            release_reclaim_guard
+            die "resource '$ref' was acquired concurrently by another lane"
+          fi
+        else
+          local rem owner_disp
+          rem=$(lock_remaining "$_lk_ts" "$_lk_ttl" "$now")
+          owner_disp=${_lk_name:-$cur_target}
+          release_reclaim_guard
+          die "resource '$ref' is locked by $owner_disp (${rem}s remaining)"
         fi
-        die "resource '$ref' is locked by $owner (${rem}s remaining)"
       fi
     fi
   elif [ "$ev_type" = resource-free ]; then
-    rm -f "$lock" || die "could not release lock '$ref'"
+    acquire_reclaim_guard "$reclaim_guard" || die "could not acquire lock guard for '$ref'"
+    [ -L "$lock" ] || { release_reclaim_guard; die "resource '$ref' is not locked"; }
+    cur_target=$(readlink "$lock" 2>/dev/null) || { release_reclaim_guard; die "could not read lock '$ref'"; }
+    parse_lock_target "$cur_target" || true
+    if [ -n "$_lk_addr" ] && [ "$_lk_addr" = "$from_addr" ]; then
+      owner_free_json=true
+    elif lock_is_expired "$_lk_ts" "$_lk_ttl" "$now"; then
+      owner_free_json=false
+      local used
+      used=$(jq -r --arg from_addr "$from_addr" '[.[] | select(.from_addr == $from_addr and (.type != "resource-free" or .owner_free == false))] | length' <<<"$existing")
+      if [ "$used" -ge "$budget" ]; then
+        release_reclaim_guard
+        die "peer post budget exhausted ($used/$budget); use lane.sh escalate to notify your coordinator"
+      fi
+    else
+      local rem owner_disp
+      rem=$(lock_remaining "$_lk_ts" "$_lk_ttl" "$now")
+      owner_disp=${_lk_name:-$cur_target}
+      release_reclaim_guard
+      die "resource '$ref' is locked by $owner_disp (${rem}s remaining)"
+    fi
+    rm -f "$lock" || { release_reclaim_guard; die "could not release lock '$ref'"; }
+    lock_action=free
+    lock_prev=$cur_target
+    release_reclaim_guard
   fi
 
-  local id="${now}-$$-${RANDOM}"
-  local copied_file=
-  if [ -n "$detail_file" ]; then
+  local copied_file=''
+  if [ -n "$tmp_payload" ]; then
     copied_file="$board/payloads/$id.md"
-    (umask 077; cp -- "$detail_file" "$copied_file") 2>/dev/null || die "could not copy detail file to $copied_file"
-    chmod 600 -- "$copied_file" 2>/dev/null || die "could not restrict payload copy to mode 600: $copied_file"
   fi
 
   local expires_at_json=null
@@ -510,6 +684,7 @@ cmd_post() {
 
   local tmp_ev="$board/events/.tmp.$id.json"
   local ev_path="$board/events/$id.json"
+  _cleanup_files+=("$tmp_ev")
   (umask 077; jq -n \
     --arg id "$id" \
     --argjson ts "$now" \
@@ -523,6 +698,7 @@ cmd_post() {
     --arg file "$copied_file" \
     --arg sha256 "$sha256" \
     --argjson expires_at "$expires_at_json" \
+    --argjson owner_free "$owner_free_json" \
     '{
       id: $id,
       ts: $ts,
@@ -536,9 +712,16 @@ cmd_post() {
       file: (if $file == "" then null else $file end),
       sha256: $sha256,
       expires_at: $expires_at
-    }' >"$tmp_ev") || { rm -f "$tmp_ev"; die "could not write event $id"; }
-  chmod 600 -- "$tmp_ev" 2>/dev/null || { rm -f "$tmp_ev"; die "could not restrict event file to mode 600"; }
-  mv -- "$tmp_ev" "$ev_path"
+    } + (if $owner_free == null then {} else {owner_free: $owner_free} end)' >"$tmp_ev") || { _rollback_lock; die "could not write event $id"; }
+  chmod 600 -- "$tmp_ev" 2>/dev/null || { _rollback_lock; die "could not restrict event file to mode 600"; }
+  if [ -n "$tmp_payload" ]; then
+    mv -f -- "$tmp_payload" "$copied_file" 2>/dev/null || { _rollback_lock; die "could not publish payload file to $copied_file"; }
+  fi
+  if ! mv -- "$tmp_ev" "$ev_path" 2>/dev/null; then
+    [ -n "$copied_file" ] && rm -f -- "$copied_file" 2>/dev/null || true
+    _rollback_lock
+    die "could not publish event $id"
+  fi
 
   # Supersede any earlier undelivered/unexpired event sharing (from, to, type, ref).
   local old_ids old_id
@@ -714,8 +897,8 @@ cmd_peers() {
 }
 
 cmd_wait_event() {
-  local wait_usage='usage: lane.sh wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--coordinator <id>]'
-  local w_type='' w_ref='' w_from='' timeout=300 coord_arg=''
+  local wait_usage='usage: lane.sh wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>]'
+  local w_type='' w_ref='' w_from='' timeout=300 poll=${HERDR_SPAWN_WAIT_POLL:-1} coord_arg=''
   while [ $# -gt 0 ]; do
     case $1 in
       --type)
@@ -726,6 +909,8 @@ cmd_wait_event() {
         shift; [ $# -ge 1 ] || die "--from requires a value"; w_from=$1; shift ;;
       --timeout)
         shift; [ $# -ge 1 ] || die "--timeout requires a value"; timeout=$1; shift ;;
+      --poll)
+        shift; [ $# -ge 1 ] || die "--poll requires a value"; poll=$1; shift ;;
       --coordinator)
         shift; [ $# -ge 1 ] || die "--coordinator requires a value"; coord_arg=$1; shift ;;
       *)
@@ -735,14 +920,15 @@ cmd_wait_event() {
   [ -n "$w_type" ] || die "--type is required"
   validate_event_type "$w_type"
   [ -n "$w_ref" ] || die "--ref is required"
-  local num_re='^[0-9]+$'
-  [[ $timeout =~ $num_re ]] || die "--timeout must be a non-negative integer"
+  local num9_re='^[0-9]{1,9}$'
+  [[ $timeout =~ $num9_re ]] || die "--timeout must be a non-negative integer (up to 9 digits)"
+  timeout=$((10#$timeout))
 
-  local poll=${HERDR_SPAWN_WAIT_POLL:-1}
-  local poll_re='^[0-9]+(\.[0-9]+)?$'
-  [[ $poll =~ $poll_re && $poll =~ [1-9] ]] || die "HERDR_SPAWN_WAIT_POLL must be a positive number"
+  local poll_re='^[0-9]{1,6}(\.[0-9]{1,3})?$'
+  [[ $poll =~ $poll_re && $poll =~ [1-9] ]] || die "--poll / HERDR_SPAWN_WAIT_POLL must be a positive number"
 
-  local coord ckey board deadline now rc events expired superseded match
+  local coord ckey board deadline now rc events expired superseded match lock_active wlock wtarget
+  local lock_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
   coord=$(resolve_coordinator "$coord_arg")
   ckey=$(coord_key_of "$coord")
   board=$base_dir/$ckey
@@ -752,29 +938,49 @@ cmd_wait_event() {
     rc=0
     check_board_safe_ro "$board" || rc=$?
     if [ "$rc" -eq 0 ]; then
-      events=$(read_events_json "$board/events")
-      expired=$(list_ids_json "$board/state/expired")
-      superseded=$(list_ids_json "$board/state/superseded")
       now=$(date +%s)
-      match=$(jq -c \
-        --arg type "$w_type" \
-        --arg ref "$w_ref" \
-        --arg from "$w_from" \
-        --argjson now "$now" \
-        --argjson expired "$expired" \
-        --argjson superseded "$superseded" \
-        '
-        def has_id($arr; $id): ($arr | index($id)) != null;
-        [ .[]
-          | select(.type == $type and .ref == $ref)
-          | select($from == "" or .from == $from)
-          | select((has_id($expired; .id) | not) and (has_id($superseded; .id) | not))
-          | select(.expires_at == null or .expires_at > $now)
-        ] | sort_by([.ts, .id]) | last // empty
-        ' <<<"$events")
-      if [ -n "$match" ]; then
-        printf '%s\n' "$match"
-        exit 0
+      lock_active=0
+      if [ "$w_type" = resource-free ] && match_re_c "$w_ref" "$lock_re"; then
+        wlock="$board/locks/$w_ref"
+        if [ -L "$wlock" ]; then
+          wtarget=$(readlink "$wlock" 2>/dev/null || true)
+          if [ -n "$wtarget" ] && parse_lock_target "$wtarget" && lock_is_expired "$_lk_ts" "$_lk_ttl" "$now"; then
+            lock_active=0
+          else
+            lock_active=1
+          fi
+        elif [ -e "$wlock" ]; then
+          lock_active=1
+        fi
+      fi
+      if [ "$lock_active" -eq 0 ]; then
+        events=$(read_events_json "$board/events")
+        expired=$(list_ids_json "$board/state/expired")
+        superseded=$(list_ids_json "$board/state/superseded")
+        match=$(jq -c \
+          --arg type "$w_type" \
+          --arg ref "$w_ref" \
+          --arg from "$w_from" \
+          --argjson now "$now" \
+          --argjson expired "$expired" \
+          --argjson superseded "$superseded" \
+          '
+          def has_id($arr; $id): ($arr | index($id)) != null;
+          (if $type == "resource-free" then
+             ([ .[] | select(.type == "resource-lock" and .ref == $ref) ] | sort_by([.ts, .id]) | last)
+           else null end) as $latest_lock
+          | [ .[]
+              | select(.type == $type and .ref == $ref)
+              | select($from == "" or .from == $from)
+              | select((has_id($expired; .id) | not) and (has_id($superseded; .id) | not))
+              | select(.expires_at == null or .expires_at > $now)
+              | select($latest_lock == null or ([.ts, .id] > [$latest_lock.ts, $latest_lock.id]))
+            ] | sort_by([.ts, .id]) | last // empty
+          ' <<<"$events")
+        if [ -n "$match" ]; then
+          printf '%s\n' "$match"
+          exit 0
+        fi
       fi
     fi
     now=$(date +%s)
@@ -788,9 +994,7 @@ cmd_wait_event() {
 cmd_summary() {
   local coord=${1:-}
   [ -n "$coord" ] || exit 0
-  local LC_ALL=C
-  local re='^/[A-Za-z0-9._/-]+$'
-  [[ $base_dir =~ $re ]] || exit 0
+  board_root_ok "$base_dir" || exit 0
   is_private_dir "$base_dir" || exit 0
 
   local ckey board

@@ -1,6 +1,8 @@
-// A Claude Code session that starts a lane is a coordinator, and only the session itself can set its name and
-// prompt-bar color. spawn.sh leaves a request under its state directory, keyed by the session ID; once the
-// session is idle this module runs /rename and /color for whichever the session does not have yet.
+// A Claude Code session declared a coordinator (via /coordinator, lane.sh coordinator, or spawning a lane)
+// needs its own name and prompt-bar color, which only the session itself can set. lane.sh leaves a request under
+// its state directory, keyed by the session ID; once the session is idle this module runs /rename and /color for
+// whichever the session does not have yet. It also registers /coordinator so the user can declare a session
+// before its first lane without spending a turn.
 
 const chunk = 4 * 1024 * 1024
 const colors = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan']
@@ -72,14 +74,52 @@ function whenIdle($, turn) {
   })
 }
 
+async function declareCoordinator($, turn) {
+  let hookEnv
+  try {
+    hookEnv = await $.process.hookEnv()
+  } catch (error) {
+    return { text: `herdr-spawn: could not declare coordinator: ${error.message}` }
+  }
+  const root = hookEnv?.CLAUDE_PLUGIN_ROOT
+  if (!root) return { text: 'herdr-spawn: could not declare coordinator: CLAUDE_PLUGIN_ROOT is not set' }
+  const script = `${root}/skills/herdr-spawn/scripts/lane.sh`
+  let ran
+  try {
+    ran = await $.process.run(['bash', script, 'coordinator'], { env: hookEnv })
+  } catch (error) {
+    return { text: `herdr-spawn: could not declare coordinator: ${error.message}` }
+  }
+  if (ran.exitCode !== 0) {
+    return { text: ran.stderr.trim() || `herdr-spawn: lane.sh coordinator exited ${ran.exitCode}` }
+  }
+  whenIdle($, turn)
+  const rules = ran.stdout.trim()
+  let summary = 'Declared this session as a herdr-spawn coordinator.'
+  if (ran.stderr.includes('not inside Herdr')) {
+    summary += ' (not inside Herdr; no terminal or pane was labeled)'
+  }
+  return rules ? { text: summary, context: [rules], isTextDisplayOnly: true } : { text: summary }
+}
+
 export function register(on) {
   const turn = { running: false, applying: false, asked: new Set() }
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
+    try {
+      await $.command.register({
+        name: 'coordinator',
+        description: 'Declare this session a herdr-spawn coordinator',
+      })
+    } catch (error) {
+      $.ui.log(`herdr-spawn: could not register /coordinator: ${error.message}`, { to: 'debug' })
+    }
     whenIdle($, turn)
     return result
   })
+
+  on('command.run', { command: 'coordinator' }, ($, _e) => declareCoordinator($, turn))
 
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) turn.running = true

@@ -35,10 +35,18 @@ if [ "${1:-}" = "--peer" ]; then
       [ -n "$(find "$d" -prune -perm 0700 -print 2>/dev/null)" ]
   }
 
-  validate_peer_board() {
+  board_root_ok() {
     local LC_ALL=C
-    local re='^/[A-Za-z0-9._/-]+$'
-    [[ $base_dir =~ $re ]] || return 1
+    local d=$1 re='^/[A-Za-z0-9._/-]+$'
+    [[ $d =~ $re ]] || return 1
+    case $d in
+      */../*|*/..) return 1 ;;
+    esac
+    return 0
+  }
+
+  validate_peer_board() {
+    board_root_ok "$base_dir" || return 1
     is_private_dir "$base_dir" || return 1
     is_private_dir "$board" || return 1
     is_private_dir "$board/events" || return 1
@@ -110,6 +118,7 @@ if [ "${1:-}" = "--peer" ]; then
       and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
       and (.expires_at == null or (.expires_at | type) == "number")
       and (.sha256 == null or ((.sha256 | type) == "string" and (.sha256 | no_ctl)))
+      and (.owner_free == null or (.owner_free | type) == "boolean")
     ))'
     if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
       return 0
