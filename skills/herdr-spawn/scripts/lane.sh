@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
-#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]
+#                           lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" [<detail-file>] | events [...] | peers | wait-event ...
+#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>] | events [...] | peers
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
 # but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
@@ -23,7 +24,7 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -230,6 +231,10 @@ claude_goal_verified() { # <manifest> <goal-id> <session-id> <claude-cwd>
 }
 
 case $cmd in
+  post|events|peers|wait-event)
+    shift
+    exec "$here/lane-board.sh" "$cmd" "$@"
+    ;;
   done|escalate|milestone)
     [ $# -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || die "$usage"
     ;;
@@ -400,6 +405,7 @@ if [ "$cmd" = board ]; then
   if [ "$(jq 'length' <<<"$lanes_json")" -eq 0 ]; then
     [ "$failed" = 0 ] || [ "$failed" -lt "$total" ] || die "could not read $failed of $total lane terminals"
     echo "no lanes for $coordinator"
+    "$here/lane-board.sh" summary "$coordinator" || true
     [ "$failed" = 0 ] || echo "$unread" >&2
     exit 0
   fi
@@ -470,6 +476,7 @@ if [ "$cmd" = board ]; then
     # shellcheck disable=SC2059
     printf "$fmt" "$status" "$name" "$at" "$age" "$note"
   done
+  "$here/lane-board.sh" summary "$coordinator" || true
   [ "$failed" = 0 ] || echo "$unread" >&2
   exit 0
 fi
