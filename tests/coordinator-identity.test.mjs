@@ -22,7 +22,7 @@ const recordOf = {
 
 function host({ transcript = message('hello'), stored = request, path = requestPath,
   env = { XDG_STATE_HOME: '/state', HOME: '/home/someone' }, surfaces = ['terminal'], reject, refuse = [],
-  turnDuring, clearDuring, typedDuring = {} } = {}) {
+  turnDuring, clearDuring, typedDuring = {}, registerError, hookEnv, hookEnvError, onProcessRun } = {}) {
   // Each happens once: a command that rejects, and a turn that starts or a session switch while the mod waits on the
   // named host call.
   let rejecting = reject;
@@ -41,6 +41,9 @@ function host({ transcript = message('hello'), stored = request, path = requestP
   if (stored) files.set(path, Buffer.from(row(stored)));
   if (transcript !== null) files.set(transcriptPath, Buffer.from(transcript));
   const handlers = new Map();
+  const commandHandlers = new Map();
+  const registered = [];
+  const processRuns = [];
   const timers = [];
   const commands = [];
   const writes = [];
@@ -83,6 +86,11 @@ function host({ transcript = message('hello'), stored = request, path = requestP
       },
     },
     command: {
+      register: async spec => {
+        if (registerError) throw new Error(registerError);
+        registered.push(spec);
+        return { command: spec.name, dispose: async () => {} };
+      },
       // A refused command resolves like any other; only the transcript lacks its row.
       run: async call => {
         if (call.command === rejecting) {
@@ -96,13 +104,38 @@ function host({ transcript = message('hello'), stored = request, path = requestP
         await during(call.command);
       },
     },
+    process: {
+      hookEnv: async () => {
+        if (hookEnvError) throw new Error(hookEnvError);
+        return hookEnv ?? { CLAUDE_PLUGIN_ROOT: '/plugin', CLAUDE_CODE_SESSION_ID: current.id };
+      },
+      run: async (argv, init) => {
+        processRuns.push({ argv, init });
+        if (onProcessRun) return onProcessRun(argv, init, { files, current });
+        if (!files.has(current.path)) {
+          files.set(current.path, Buffer.from(row({ sessionId: current.id, name: 'coord-repo', color: 'orange', done: false })));
+        }
+        return { exitCode: 0, stdout: 'You are a herdr-spawn coordinator.\n- Keep lanes moving.\n', stderr: '' };
+      },
+    },
     ui: { log: text => { logs.push(text); } },
   };
-  register((event, handler) => handlers.set(event, handler));
+  register((event, matcherOrHandler, maybeHandler) => {
+    if (typeof matcherOrHandler === 'function') {
+      handlers.set(event, matcherOrHandler);
+    } else if (event === 'command.run' && matcherOrHandler?.command) {
+      commandHandlers.set(matcherOrHandler.command, maybeHandler);
+    }
+  });
 
   async function fire(event, e = {}) {
     const passed = {};
     assert.equal(await handlers.get(event)($, e, async () => passed), passed);
+  }
+  async function runCommand(name, args = '') {
+    const handler = commandHandlers.get(name);
+    assert.ok(handler, `no handler for /${name}`);
+    return handler($, { command: name, args }, async () => ({}));
   }
   async function elapse() {
     for (const callback of timers.splice(0)) await callback();
@@ -116,7 +149,7 @@ function host({ transcript = message('hello'), stored = request, path = requestP
     await fire('turn.complete');
     await elapse();
   }
-  return { fire, elapse, start, turn, append, clear, saved, commands, writes, logs };
+  return { fire, runCommand, elapse, start, turn, append, clear, saved, commands, registered, processRuns, writes, logs };
 }
 
 test('sets both when the session has neither, then marks the request done', async () => {
@@ -316,4 +349,94 @@ test('without XDG_STATE_HOME the request is under the home directory', async () 
   assert.deepEqual(session.commands, both);
   assert.deepEqual(session.writes, [path]);
   assert.equal(session.saved().done, true);
+});
+
+test('session.start registers /coordinator and still applies identity if registration fails', async () => {
+  const ok = host({ stored: null });
+  await ok.start();
+  assert.equal(ok.registered.length, 1);
+  assert.equal(ok.registered[0].name, 'coordinator');
+  assert.equal(ok.registered[0].immediate, undefined);
+
+  const failed = host({ registerError: '"/coordinator" refused: already taken' });
+  await failed.start();
+  assert.deepEqual(failed.commands, both);
+  assert.match(failed.logs.join('\n'), /already taken/);
+});
+
+test('/coordinator declares via lane.sh, injects rules context, and triggers identity right away', async () => {
+  const session = host({ stored: null });
+  await session.start();
+  assert.deepEqual(session.commands, []);
+
+  const result = await session.runCommand('coordinator');
+  assert.deepEqual(session.processRuns, [{
+    argv: ['bash', '/plugin/skills/herdr-spawn/scripts/lane.sh', 'coordinator'],
+    init: { env: { CLAUDE_PLUGIN_ROOT: '/plugin', CLAUDE_CODE_SESSION_ID: id } },
+  }]);
+  assert.equal(result.isTextDisplayOnly, true);
+  assert.equal(result.text, 'Declared this session as a herdr-spawn coordinator.');
+  assert.deepEqual(result.context, ['You are a herdr-spawn coordinator.\n- Keep lanes moving.']);
+  // Still inside/just after command.run, identity runs once the idle timer fires.
+  assert.deepEqual(session.commands, []);
+  await session.elapse();
+  assert.deepEqual(session.commands, [
+    { command: 'rename', args: 'coord-repo' },
+    { command: 'color', args: 'orange' },
+  ]);
+  assert.equal(session.saved().done, true);
+});
+
+test('/coordinator respects existing name/color and never runs identity inside a running turn', async () => {
+  const session = host({ stored: null, transcript: title + message('hello') });
+  await session.start();
+  await session.runCommand('coordinator');
+  await session.fire('turn.start');
+  await session.elapse();
+  assert.deepEqual(session.commands, []);
+  await session.turn();
+  assert.deepEqual(session.commands, [{ command: 'color', args: 'orange' }]);
+  assert.equal(session.saved().done, true);
+});
+
+test('/coordinator reports errors from lane.sh or hookEnv without injecting bogus context', async () => {
+  const badExit = host({
+    stored: null,
+    onProcessRun: async () => ({ exitCode: 1, stdout: '', stderr: 'lane.sh: not inside Herdr\n' }),
+  });
+  await badExit.start();
+  const r1 = await badExit.runCommand('coordinator');
+  assert.equal(r1.text, 'lane.sh: not inside Herdr');
+  assert.equal(r1.context, undefined);
+  await badExit.elapse();
+  assert.deepEqual(badExit.commands, []);
+
+  const badEnv = host({ stored: null, hookEnvError: 'data dir unwritable' });
+  await badEnv.start();
+  const r2 = await badEnv.runCommand('coordinator');
+  assert.match(r2.text, /data dir unwritable/);
+  assert.equal(r2.context, undefined);
+});
+
+test('/coordinator notes when outside Herdr while still injecting rules and scheduling identity', async () => {
+  const session = host({
+    stored: null,
+    onProcessRun: async (_argv, _init, { files, current }) => {
+      files.set(current.path, Buffer.from(row({ sessionId: current.id, name: 'coord-repo', color: 'orange', done: false })));
+      return {
+        exitCode: 0,
+        stdout: 'You are a herdr-spawn coordinator.\n',
+        stderr: 'lane.sh: warning: not inside Herdr; no terminal or pane was labeled\n',
+      };
+    },
+  });
+  await session.start();
+  const res = await session.runCommand('coordinator');
+  assert.match(res.text, /not inside Herdr/);
+  assert.deepEqual(res.context, ['You are a herdr-spawn coordinator.']);
+  await session.elapse();
+  assert.deepEqual(session.commands, [
+    { command: 'rename', args: 'coord-repo' },
+    { command: 'color', args: 'orange' },
+  ]);
 });
