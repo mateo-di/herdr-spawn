@@ -251,6 +251,16 @@ if [ "$origin" = builtin ]; then
   fi
 fi
 
+# Quotes a value as one literal word for bash, zsh (including EXTENDED_GLOB) and POSIX sh.
+shell_quote() {
+  local LC_ALL=C sq="'" repl="'\\''"
+  if [[ $1 =~ ^[A-Za-z0-9_./:@+-]+$ ]]; then
+    printf '%s' "$1"
+  else
+    printf "'%s'" "${1//$sq/$repl}"
+  fi
+}
+
 opencode_plugin="file://$adapters/opencode/herdr-lanes"
 opencode_config() {
   local config plugin=''
@@ -268,18 +278,17 @@ opencode_config() {
   jq -n --arg p "$plugin" --arg model "$model" '
     (if $p == "" then {} else {plugins: [$p]} end)
     + (if $model == "" then {} else {$model} end)' >"$config" || return 1
-  printf %q "$config"
+  shell_quote "$config"
 }
 
 # shellcheck disable=SC2016 # jq variables, not shell variables.
-oc_inline_filter='
-  (env.OPENCODE_CONFIG_CONTENT // "" | if . == "" then {} else fromjson end)
-  | if type != "object" then error("expected one JSON object") else . end
-  | .model = $model
-  | if $plugin != "" and (.plugins | type) == "array"
-      and all(.plugins[]; . != $plugin and (type != "array" or .[0] != $plugin))
-    then .plugins += [$plugin] else . end
-'
+oc_inline_filter='(env.OPENCODE_CONFIG_CONTENT // "" | if . == "" then {} else fromjson end)'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | if type != "object" then error("expected one JSON object") else . end'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | .model = $model'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | if $plugin != "" and (.plugins | type) == "array" and all(.plugins[]; . != $plugin and (type != "array" or .[0] != $plugin)) then .plugins += [$plugin] else . end'
 oc_inline=''
 if [ "$origin:$agent" = builtin:opencode ] && [ -n "$model" ]; then
   inline_plugin=''
@@ -288,8 +297,7 @@ if [ "$origin:$agent" = builtin:opencode ] && [ -n "$model" ]; then
   # The inherited JSON can hold credentials, so never paste it into a pane or print parse errors.
   jq -nce --arg model "$model" --arg plugin "$inline_plugin" "$oc_inline_filter" >/dev/null 2>&1 ||
     die "OPENCODE_CONFIG_CONTENT must contain one valid JSON object to route a model"
-  printf -v oc_inline 'jq -nce --arg model %q --arg plugin %q %q 2>/dev/null' \
-    "$model" "$inline_plugin" "$oc_inline_filter"
+  oc_inline="jq -nce --arg model $(shell_quote "$model") --arg plugin $(shell_quote "$inline_plugin") $(shell_quote "$oc_inline_filter") 2>/dev/null"
 fi
 
 # Fills the template's placeholders in one pass, so substituted text (a goal that itself holds "{name}") is
@@ -300,15 +308,15 @@ expand() {
     out+=${rest%%"{"*}
     rest=${rest#*"{"}
     case $rest in
-      "name}"*) out+=$session_name; rest=${rest#"name}"} ;;
-      "prompt}"*) out+="\"\$(cat $(printf %q "$promptfile"))\""; rest=${rest#"prompt}"} ;;
-      "promptfile}"*) out+=$(printf %q "$promptfile"); rest=${rest#"promptfile}"} ;;
-      "goal}"*) out+=$(printf %q "$goal"); rest=${rest#"goal}"} ;;
-      "slashgoal}"*) out+=$(printf %q "/goal $goal (brief: $promptfile)"); rest=${rest#"slashgoal}"} ;;
-      "adapters}"*) out+=$(printf %q "$adapters"); rest=${rest#"adapters}"} ;;
-      "model}"*) out+=$(printf %q "$model"); rest=${rest#"model}"} ;;
+      "name}"*) out+=$(shell_quote "$session_name"); rest=${rest#"name}"} ;;
+      "prompt}"*) out+="\"\$(cat $(shell_quote "$promptfile"))\""; rest=${rest#"prompt}"} ;;
+      "promptfile}"*) out+=$(shell_quote "$promptfile"); rest=${rest#"promptfile}"} ;;
+      "goal}"*) out+=$(shell_quote "$goal"); rest=${rest#"goal}"} ;;
+      "slashgoal}"*) out+=$(shell_quote "/goal $goal (brief: $promptfile)"); rest=${rest#"slashgoal}"} ;;
+      "adapters}"*) out+=$(shell_quote "$adapters"); rest=${rest#"adapters}"} ;;
+      "model}"*) out+=$(shell_quote "$model"); rest=${rest#"model}"} ;;
       "modelarg}"*)
-        if [ -n "$model" ]; then out+=$(printf -- '--model %q' "$model"); fi
+        if [ -n "$model" ]; then out+="--model $(shell_quote "$model")"; fi
         rest=${rest#"modelarg}"} ;;
       "occonfig}"*)
         out+=$(opencode_config) || return 1
@@ -443,8 +451,8 @@ named_launch() { # <prefix> <empty arrays> <condition> <filled arrays> <command>
     return 0
   fi
   local mark output=
-  mark="printf '%s\n' ${8:-ready} > $(printf %q "$startup_dir/result")"
-  [[ $3 != *herdr_spawn_o* ]] || output="herdr_spawn_o=$(printf %q "$startup_dir/out"); "
+  mark="printf '%s\n' ${8:-ready} > $(shell_quote "$startup_dir/result")"
+  [[ $3 != *herdr_spawn_o* ]] || output="herdr_spawn_o=$(shell_quote "$startup_dir/out"); "
   launch="$1$output$2; if $3; then $4; else printf '%s\n' 'spawn.sh: $7' >&2; fi; $mark; $5"
 }
 
@@ -558,7 +566,7 @@ color_claude() {
   color=${choices[RANDOM % ${#choices[@]}]}
   command=$(expand "claude \"\${herdr_spawn_a[@]}\" ${template#claude }") || die "could not prepare the $key launch"
   # The user settings only: this call must not load the settings of a repository nobody has trusted yet.
-  call="$naming_limit claude -p --safe-mode --setting-sources user -n $session_name --session-id $uuid '/color $color'"
+  call="$naming_limit claude -p --safe-mode --setting-sources user -n $(shell_quote "$session_name") --session-id $uuid '/color $color'"
   # A function or alias cannot be time-limited, so a wrapped `claude` starts without a color.
   condition="[[ \$(command -v claude) = /* ]] && $call </dev/null >\"\$herdr_spawn_o\" 2>/dev/null"
   condition+=" && [ \"\$(<\"\$herdr_spawn_o\")\" = 'Session color set to: $color' ]"
@@ -583,8 +591,8 @@ name_codex() {
   command=$(expand 'codex "${herdr_spawn_d[@]}" "${herdr_spawn_before[@]}" {modelarg} "${herdr_spawn_after[@]}" {prompt}') ||
     die "could not prepare the $key launch"
   condition="[[ \$(command -v codex) = /* ]] && herdr_spawn_app=codex"
-  condition+=" && herdr_spawn_id=\$(node $(printf %q "$scriptdir/codex-lane.mjs") --name-only $name"
-  [ -z "$model" ] || condition+=" $(printf %q "$model")"
+  condition+=" && herdr_spawn_id=\$(node $(shell_quote "$scriptdir/codex-lane.mjs") --name-only $(shell_quote "$name")"
+  [ -z "$model" ] || condition+=" $(shell_quote "$model")"
   condition+=")"
   # shellcheck disable=SC2016 # The child shell holds the thread ID and the app.
   named_launch "$daemon" 'herdr_spawn_before=(); herdr_spawn_after=(); herdr_spawn_app=' "$condition" \
@@ -602,7 +610,7 @@ name_opencode() {
   prefix=$(expand "$prefix") || die "could not prepare the $key launch"
   plain=$(expand "opencode$standalone $args") || die "could not prepare the $key launch"
   command=$(expand "opencode$standalone \"\${herdr_spawn_a[@]}\" $args") || die "could not prepare the $key launch"
-  match="--arg title $session_name --arg directory \"\$herdr_spawn_dir\""
+  match="--arg title $(shell_quote "$session_name") --arg directory \"\$herdr_spawn_dir\""
   # shellcheck disable=SC2016 # jq variables, not shell variables.
   filter='select(length == 1) | .[0].data | select(.title == $title and .location.directory == $directory)'
   # shellcheck disable=SC2016
@@ -610,7 +618,7 @@ name_opencode() {
   condition="herdr_spawn_dir=\$(pwd -P) && $naming_limit opencode api$standalone session.create"
   condition+=" --data \"\$(jq -cn $match '{\$title, location: {\$directory}}')\""
   condition+=" </dev/null >\"\$herdr_spawn_o\" 2>/dev/null"
-  condition+=" && herdr_spawn_id=\$(jq -esr $match $(printf %q "$filter") <\"\$herdr_spawn_o\" 2>/dev/null)"
+  condition+=" && herdr_spawn_id=\$(jq -esr $match $(shell_quote "$filter") <\"\$herdr_spawn_o\" 2>/dev/null)"
   # shellcheck disable=SC2016 # The child shell holds the session ID.
   named_launch "$prefix" 'herdr_spawn_a=()' "$condition" 'herdr_spawn_a=(--session "$herdr_spawn_id")' "$command" "$plain" \
     'could not create a named OpenCode session; starting with the default title'
@@ -639,10 +647,10 @@ prepare_launch() {
     local result
     create_startup_dir || die "could not create Codex startup directory"
     startup_kind='Codex native goal startup' want_app=codex
-    launch=$(printf 'node %q %q %q %q %q' "$scriptdir/codex-lane.mjs" "$startup_dir" "$promptfile" "$goal" "$session_name")
-    if [ -n "$model" ]; then launch+=" $(printf %q "$model")"; fi
-    result=$(printf %q "$startup_dir/result")
-    launch+=" || { if [ -d $(printf %q "$startup_dir") ] && [ ! -s $result ]; then printf '%s\n' 'error Codex lane helper failed (Node.js 18+ is required in the child shell)' > $result; fi; }"
+    launch="node $(shell_quote "$scriptdir/codex-lane.mjs") $(shell_quote "$startup_dir") $(shell_quote "$promptfile") $(shell_quote "$goal") $(shell_quote "$session_name")"
+    if [ -n "$model" ]; then launch+=" $(shell_quote "$model")"; fi
+    result=$(shell_quote "$startup_dir/result")
+    launch+=" || { if [ -d $(shell_quote "$startup_dir") ] && [ ! -s $result ]; then printf '%s\n' 'error Codex lane helper failed (Node.js 18+ is required in the child shell)' > $result; fi; }"
   else
     case "$origin:$agent" in
       builtin:codex) name_codex ;;
@@ -727,9 +735,9 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     fi
     shell=${SHELL:-/bin/sh}
     prepare_launch
-    line="$launch; exec $(printf %q "$shell")"
+    line="$launch; exec $(shell_quote "$shell")"
     if [ -n "$lane" ]; then
-      line="export LANE_MODE=$(printf %q "$lane"); export LANE_COORDINATOR=$(printf %q "$HC_TERMINAL_ID"); $line"
+      line="export LANE_MODE=$(shell_quote "$lane"); export LANE_COORDINATOR=$(shell_quote "$HC_TERMINAL_ID"); $line"
     fi
     cwd=$workdir
     [ -n "$cwd" ] || cwd=$PWD
@@ -779,9 +787,9 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
   prepare_launch
   # Grouped, so none of the launch runs after a failed cd. A template may end in a comment or a separator, which
   # only a newline closes.
-  line="cd $(printf %q "$PWD") && {
+  line="cd $(shell_quote "$PWD") && {
 $launch
-}; exec $(printf %q "$shell")"
+}; exec $(shell_quote "$shell")"
   split=$(herdr-app 'do' pane.split --pane "$target" --direction "$dir" \
     --argv "$(jq -cn --arg sh "$shell" --arg line "$line" '[$sh, "-ic", $line]')") ||
     die "split of $target failed: $split"
@@ -830,7 +838,7 @@ if [ -n "$lane" ]; then
   herdr pane report-metadata "$pane" --source herdr-spawn --token "lane_of=$HERDR_PANE_ID" --token "lane_mode=$lane" \
     --token lane_state=working --token "lane_report=start-$goal_id" >/dev/null ||
     die "recording the lane tokens on pane $pane failed, pane left open"
-  launch="export LANE_MODE=$(printf %q "$lane"); export LANE_COORDINATOR=$(printf %q "$HERDR_PANE_ID"); $launch"
+  launch="export LANE_MODE=$(shell_quote "$lane"); export LANE_COORDINATOR=$(shell_quote "$HERDR_PANE_ID"); $launch"
 fi
 herdr pane run "$pane" "$launch" >/dev/null || die "launch failed; pane $pane left open"
 
