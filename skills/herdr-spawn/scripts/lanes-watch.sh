@@ -185,11 +185,24 @@ deliver_peers() {
   done
   [ "${#ev_files[@]}" -gt 0 ] || return 0
 
-  local all_events delivered superseded expired pending
-  if ! all_events=$(jq -sc '[.[] | select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))]' "${ev_files[@]}" 2>/dev/null); then
+  local all_events delivered superseded expired pending ev_filter
+  ev_filter='select(
+    type == "object"
+    and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
+    and (.ts | type) == "number"
+    and (.from | type) == "string" and (.from_addr | type) == "string"
+    and (.to == null or (.to | type) == "string")
+    and (.to_addr == null or (.to_addr | type) == "string")
+    and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
+    and (.ref | type) == "string" and (.summary | type) == "string"
+    and (.file == null or (.file | type) == "string")
+    and (.expires_at == null or (.expires_at | type) == "number")
+    and (.sha256 == null or (.sha256 | type) == "string")
+  )'
+  if ! all_events=$(jq -sc "[.[] | $ev_filter]" "${ev_files[@]}" 2>/dev/null); then
     all_events=$({
       for f in "${ev_files[@]}"; do
-        jq -c 'select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))' "$f" 2>/dev/null || true
+        jq -c "$ev_filter" "$f" 2>/dev/null || true
       done
     } | jq -sc '.')
   fi
@@ -242,7 +255,7 @@ deliver_peers() {
     .[]
     | . as $ev
     | ($cur | map(select((.pane_id != null and .pane_id == $ev.to_addr) or .name == $ev.to)) | .[0]) as $t
-    | select($t == null or ($ev.expires_at != null and $now >= $ev.expires_at))
+    | select($t == null or $t.state == "done" or ($ev.expires_at != null and $now >= $ev.expires_at))
     | [ $ev.id, ($ev.from | clean), (($ev.from_addr // "-") | clean), ($ev.to | clean), ($ev.ref | clean), (($ev.file // "") | clean) ]
     | join("\u001f")
   ' <<<"$pending")
@@ -280,6 +293,42 @@ deliver_peers() {
 
   while IFS=$'\x1f' read -r target_pane id_csv text; do
     [ -n "$target_pane" ] || continue
+    local live_info='' live_status='' live_lane_state=''
+    live_info=$(herdr agent get "$target_pane" 2>/dev/null) || live_info=''
+    if [ -n "$live_info" ]; then
+      live_status=$(jq -r '.result.agent.agent_status // empty' <<<"$live_info" 2>/dev/null || true)
+      live_lane_state=$(jq -r '.result.agent.tokens.lane_state // empty' <<<"$live_info" 2>/dev/null || true)
+    fi
+    if [ -z "$live_info" ]; then
+      log "herdr agent get $target_pane failed before prompt, deferring"
+      continue
+    fi
+    if [ "$live_lane_state" = "done" ]; then
+      local done_rows=''
+      done_rows=$(jq -r --arg ids "$id_csv" '
+        def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+        ($ids | split(",")) as $set
+        | .[]
+        | select(.id as $i | ($set | index($i)) != null)
+        | [ .id, (.from | clean), ((.from_addr // "-") | clean), (.to | clean), (.ref | clean), ((.file // "") | clean) ]
+        | join("\u001f")
+      ' <<<"$pending")
+      while IFS=$'\x1f' read -r eid efrom efa eto eref efile; do
+        [ -n "$eid" ] || continue
+        (umask 077; : >"$board/state/expired/$eid" && chmod 600 -- "$board/state/expired/$eid")
+        emsg="[lane $efrom] peer dep-changed to $eto expired undelivered (ref: $eref). Read: $efile"
+        printf 'peer-expired\t%s\t%s\t%s\n' "$efa" "$eid" "$emsg" >>"$queue"
+        log "queued: $emsg"
+      done <<<"$done_rows"
+      continue
+    fi
+    case $live_status in
+      idle|done) ;;
+      *)
+        log "target $target_pane changed to $live_status before prompt, deferring"
+        continue
+        ;;
+    esac
     if herdr agent prompt "$target_pane" "$text" >/dev/null 2>&1; then
       local del_ids=()
       IFS=, read -r -a del_ids <<<"$id_csv"

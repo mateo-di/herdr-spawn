@@ -96,12 +96,25 @@ if [ "${1:-}" = "--peer" ]; then
       printf '[]'
       return 0
     fi
-    if jq -sc '[.[] | select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))]' "${files[@]}" 2>/dev/null; then
+    local filter='select(
+      type == "object"
+      and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
+      and (.ts | type) == "number"
+      and (.from | type) == "string" and (.from_addr | type) == "string"
+      and (.to == null or (.to | type) == "string")
+      and (.to_addr == null or (.to_addr | type) == "string")
+      and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
+      and (.ref | type) == "string" and (.summary | type) == "string"
+      and (.file == null or (.file | type) == "string")
+      and (.expires_at == null or (.expires_at | type) == "number")
+      and (.sha256 == null or (.sha256 | type) == "string")
+    )'
+    if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
       return 0
     fi
     {
       for f in "${files[@]}"; do
-        jq -c 'select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))' "$f" 2>/dev/null || true
+        jq -c "$filter" "$f" 2>/dev/null || true
       done
     } | jq -sc '.'
   }
@@ -206,7 +219,8 @@ if [ "${1:-}" = "--peer" ]; then
       continue
     else
       st=$(printf '%s' "$info" | jq -r '.state // empty' 2>/dev/null || true)
-      if [ "$st" = "finished" ]; then
+      lane_st=$(printf '%s' "$info" | jq -r '.labels.lane_state // empty' 2>/dev/null || true)
+      if [ "$st" = "finished" ] || [ "$lane_st" = "done" ]; then
         gone=1
       elif [ "$st" != "live" ]; then
         failures=$((failures + 1))

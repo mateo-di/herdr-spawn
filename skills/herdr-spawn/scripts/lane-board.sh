@@ -158,12 +158,25 @@ read_events_json() {
     printf '[]'
     return 0
   fi
-  if jq -sc '[.[] | select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))]' "${files[@]}" 2>/dev/null; then
+  local filter='select(
+    type == "object"
+    and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))
+    and (.ts | type) == "number"
+    and (.from | type) == "string" and (.from_addr | type) == "string"
+    and (.to == null or (.to | type) == "string")
+    and (.to_addr == null or (.to_addr | type) == "string")
+    and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
+    and (.ref | type) == "string" and (.summary | type) == "string"
+    and (.file == null or (.file | type) == "string")
+    and (.expires_at == null or (.expires_at | type) == "number")
+    and (.sha256 == null or (.sha256 | type) == "string")
+  )'
+  if jq -sc "[.[] | $filter]" "${files[@]}" 2>/dev/null; then
     return 0
   fi
   {
     for f in "${files[@]}"; do
-      jq -c 'select(type == "object" and (.id | type) == "string" and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")))' "$f" 2>/dev/null || true
+      jq -c "$filter" "$f" 2>/dev/null || true
     done
   } | jq -sc '.'
 }
@@ -269,6 +282,9 @@ cmd_post() {
   [ "$has_ref" = 1 ] && [ -n "$ref" ] || die "--ref is required and cannot be empty"
   [ "${#ref}" -le 128 ] || die "--ref must be at most 128 characters"
   ! has_cntrl "$ref" || die "--ref must not contain control characters or newlines"
+  local ref_re='^[A-Za-z0-9._:/@-]{1,128}$'
+  match_re_c "$ref" "$ref_re" ||
+    die "--ref must match ^[A-Za-z0-9._:/@-]{1,128}$"
   if [ "$ev_type" = resource-lock ] || [ "$ev_type" = resource-free ]; then
     local lock_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
     match_re_c "$ref" "$lock_re" ||
@@ -347,13 +363,13 @@ cmd_post() {
     [ -n "$from" ] || from=$from_addr
   fi
 
-  local to_addr='' tinfo='' tstate='' tstatus=''
+  local to_addr='' tinfo='' tstate='' tstatus='' tlane_state=''
   if [ "$has_to" = 1 ]; then
     local mode=tui siblings
     [ "$app" = 1 ] && mode=app
     siblings=$("$here/lanes-of.sh" "$mode" "$LANE_COORDINATOR" 2>/dev/null) || siblings=
-    to_addr=$(jq -rs --arg to "$to" 'map(select(.name == $to)) | .[0].at // empty' <<<"$siblings")
-    [ -n "$to_addr" ] || die "target lane '$to' is not a live sibling of $LANE_COORDINATOR"
+    to_addr=$(jq -rs --arg to "$to" 'map(select(.name == $to and (.state // "live") != "finished" and (.l.lane_state // "") != "done")) | .[0].at // empty' <<<"$siblings")
+    [ -n "$to_addr" ] || die "target lane '$to' is not a live active sibling of $LANE_COORDINATOR"
     if [ "$to" = "$from" ] || [ "$to_addr" = "$from_addr" ]; then
       die "target lane '$to' cannot be self"
     fi
@@ -361,8 +377,9 @@ cmd_post() {
       tinfo=$(unset HC_TERMINAL_ID; hc get "$to_addr" --json 2>/dev/null) || tinfo=
       tstate=$(jq -r '.state // empty' <<<"$tinfo" 2>/dev/null || true)
       tstatus=$(jq -r '.status.state // empty' <<<"$tinfo" 2>/dev/null || true)
-      if [ -z "$tinfo" ] || [ "$tstate" = finished ]; then
-        die "target lane '$to' is not live"
+      tlane_state=$(jq -r '.labels.lane_state // empty' <<<"$tinfo" 2>/dev/null || true)
+      if [ -z "$tinfo" ] || [ "$tstate" = finished ] || [ "$tlane_state" = "done" ]; then
+        die "target lane '$to' is not live or already done"
       fi
     fi
   fi
@@ -387,21 +404,35 @@ cmd_post() {
   fi
   existing=$(read_events_json "$board/events")
 
-  # Resource-free: validate ownership first (never silently skipped as a duplicate while lock is held).
+  # Same-owner lock refresh: atomically refresh lease without writing a new event or consuming budget.
   local lock="$board/locks/$ref" cur_target lock_ttl rest locked_at owner tmp_lock
+  if [ "$ev_type" = resource-lock ] && [ -L "$lock" ]; then
+    cur_target=$(readlink "$lock" 2>/dev/null || true)
+    if [ -n "$cur_target" ]; then
+      rest=${cur_target%:*}
+      owner=${rest%:*}
+      if [ "$owner" = "$from" ]; then
+        tmp_lock="$board/locks/.tmp.$ref.$$.$RANDOM"
+        ln -s "$from:$now:$ttl" "$tmp_lock" 2>/dev/null || die "could not refresh lock '$ref'"
+        mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; die "could not refresh lock '$ref'"; }
+        printf 'lane.sh: refreshed lock %s (%ss)\n' "$ref" "$ttl"
+        exit 0
+      fi
+    fi
+  fi
+
+  # Resource-free: validate ownership first (never silently skipped as a duplicate while lock is held).
   if [ "$ev_type" = resource-free ]; then
     [ -L "$lock" ] || die "resource '$ref' is not locked"
     cur_target=$(readlink "$lock" 2>/dev/null) || die "could not read lock '$ref'"
-    lock_ttl=${cur_target##*:}
     rest=${cur_target%:*}
-    locked_at=${rest##*:}
     owner=${rest%:*}
     [ "$owner" = "$from" ] || die "resource '$ref' is locked by $owner, not $from"
   fi
 
   # Dedup check: matching (from, to, type, ref, sha256) within dedup_sec is an idempotent no-op.
   local is_dup=0
-  if [ "$ev_type" != resource-free ]; then
+  if [ "$ev_type" != resource-free ] && [ "$ev_type" != resource-lock ]; then
     if jq -e --arg from "$from" --arg to "$to" --arg type "$ev_type" --arg ref "$ref" --arg sha "$sha256" \
       --argjson now "$now" --argjson dedup "$dedup_sec" \
       'any(.[]; .from == $from and (.to // "") == $to and .type == $type and .ref == $ref and .sha256 == $sha and ($now - (.ts // 0)) <= $dedup)' \
@@ -410,32 +441,15 @@ cmd_post() {
     fi
   fi
 
-  # For resource-lock: only treat as duplicate if $from still holds the lock (and refresh the lease atomically).
-  if [ "$ev_type" = resource-lock ] && [ "$is_dup" = 1 ]; then
-    if [ -L "$lock" ]; then
-      cur_target=$(readlink "$lock" 2>/dev/null || true)
-      rest=${cur_target%:*}
-      owner=${rest%:*}
-      if [ "$owner" = "$from" ]; then
-        tmp_lock="$board/locks/.tmp.$ref.$$.$RANDOM"
-        ln -s "$from:$now:$ttl" "$tmp_lock" 2>/dev/null || die "could not refresh lock '$ref'"
-        mv -f "$tmp_lock" "$lock" 2>/dev/null || { rm -f "$tmp_lock"; die "could not refresh lock '$ref'"; }
-        echo "lane.sh: duplicate event skipped"
-        exit 0
-      fi
-    fi
-    is_dup=0
-  fi
-
   if [ "$is_dup" = 1 ]; then
     echo "lane.sh: duplicate event skipped"
     exit 0
   fi
 
-  # Budget check (resource-free is exempt so a lane can always release its own lock).
+  # Budget check scoped by from_addr (resource-free is exempt so a lane can always release its own lock).
   if [ "$ev_type" != resource-free ]; then
     local used
-    used=$(jq -r --arg from "$from" '[.[] | select(.from == $from and .type != "resource-free")] | length' <<<"$existing")
+    used=$(jq -r --arg from_addr "$from_addr" '[.[] | select(.from_addr == $from_addr and .type != "resource-free")] | length' <<<"$existing")
     if [ "$used" -ge "$budget" ]; then
       die "peer post budget exhausted ($used/$budget); use lane.sh escalate to notify your coordinator"
     fi
@@ -533,9 +547,18 @@ cmd_post() {
   # Phase 2 delivery for targeted dep-changed events.
   if [ "$ev_type" = dep-changed ] && [ "$has_to" = 1 ]; then
     if [ "$app" = 1 ]; then
-      local envelope sendrc=0
-      envelope=$(build_envelope "$from" "$ev_type" "$ref" "$summary" "$copied_file")
-      if [ "$tstate" = live ] && { [ "$tstatus" = idle ] || [ "$tstatus" = "done" ]; }; then
+      local target_key=${to_addr//[!A-Za-z0-9_-]/_}
+      local peer_lock="$board/deliver-$target_key.lock"
+      local peer_running=0 peer_pid=''
+      if [ -d "$peer_lock" ]; then
+        peer_pid=$(cat "$peer_lock/pid" 2>/dev/null || true)
+        if [ -n "$peer_pid" ] && kill -0 "$peer_pid" 2>/dev/null; then
+          peer_running=1
+        fi
+      fi
+      if [ "$peer_running" = 0 ] && [ "$tstate" = live ] && { [ "$tstatus" = idle ] || [ "$tstatus" = "done" ]; }; then
+        local envelope sendrc=0
+        envelope=$(build_envelope "$from" "$ev_type" "$ref" "$summary" "$copied_file")
         HC_TERMINAL_ID="$from_addr" hc send "$to_addr" -- "$envelope" >/dev/null 2>&1 || sendrc=$?
         if [ "$sendrc" -eq 0 ]; then
           touch_marker "$board/state/delivered/$id"
@@ -543,7 +566,6 @@ cmd_post() {
           exit 0
         fi
       fi
-      local target_key=${to_addr//[!A-Za-z0-9_-]/_}
       local detach=nohup
       if command -v setsid >/dev/null 2>&1; then detach=setsid; fi
       (umask 077; "$detach" "$here/lanes-deliver.sh" --peer "$to_addr" "$LANE_COORDINATOR" \
@@ -679,7 +701,7 @@ cmd_peers() {
   siblings=$("$here/lanes-of.sh" "$mode" "$coord" 2>/dev/null) || siblings=
   [ -n "$siblings" ] || exit 0
   jq -rs --arg self "$self_addr" \
-    'map(select(($self == "" or .at != $self) and (.name | type) == "string" and .name != "")) | map(.name) | sort | unique | .[]' \
+    'map(select(($self == "" or .at != $self) and (.state // "live") != "finished" and (.name | type) == "string" and .name != "")) | map(.name) | unique | .[]' \
     <<<"$siblings"
 }
 
@@ -787,10 +809,11 @@ cmd_summary() {
     --argjson superseded "$superseded" \
     --argjson expired "$expired" \
     '
+    def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
     def has_id($arr; $id): ($arr | index($id)) != null;
     length as $n
     | ([.[] | select(has_id($expired; .id) or ((has_id($delivered; .id) | not) and (has_id($superseded; .id) | not) and .type == "dep-changed" and .to != null and .expires_at != null and $now >= .expires_at))] | length) as $exp
-    | (group_by(.type) | map("\(length) \(.[0].type)") | join(", ")) as $types
+    | (group_by(.type) | map("\(length) \(.[0].type | clean)") | join(", ")) as $types
     | "board: \($n) \(if $n == 1 then "event" else "events" end) (\($types), \($exp) expired)"
     ' <<<"$events"
 }
