@@ -111,9 +111,10 @@ A root lane gets a worktree and a new tab of its own:
 spawn.sh --tab /path/to/worktree --lane driver --goal 'Land the migration with verified tests' claude migration root.md
 spawn.sh --subtask-of migration --goal 'Add migration test cases' --task simple codex migration-tests tests.md
 spawn.sh --subtask-of migration --goal 'Check claims against upstream docs' --task fact-check opencode migration-check check.md
+spawn.sh --tab /path/to/worktree --lane orchestrator --goal 'Deliver the migration end to end' claude migration-orch orch.md
 ```
 
-`--lane` requires `--tab`; it opens a new tab labelled with the lane name without taking focus. `unit` executes one unit, reviewed by the caller; `driver` owns the overall result and integrates it. A subtask is a `unit` in a separate pane in the root's tab, in the root's original workdir. The original coordinator starts and receives reports from all panes; the root is a placement target, not a new reporting parent. `--subtask-of` accepts a ready, registered root lane's name, pane ID, or hc terminal ID and cannot be combined with `--tab`, `--lane`, `--space`, or an explicit split. `--space <id>` (with `--tab` only) opens that tab in another space (app) or workspace (TUI); in the app it is checked against this host's herdr-app window when that window shows the caller. Nested subtasks are rejected.
+`--lane` requires `--tab`; it opens a new tab labelled with the lane name without taking focus. `unit` executes one unit, reviewed by the caller; `driver` owns the overall result and integrates it. `orchestrator` coordinates its own unit/driver lanes for one deliverable and reports one integrated, verified result to the main session (it escalates only what needs the human); a lane cannot start an orchestrator, so layers are at most main → orchestrator → workers. A subtask is a `unit` in a separate pane in the root's tab, in the root's original workdir. The original coordinator starts and receives reports from all panes; the root is a placement target, not a new reporting parent. `--subtask-of` accepts a ready, registered root lane's name, pane ID, or hc terminal ID and cannot be combined with `--tab`, `--lane`, `--space`, or an explicit split. `--space <id>` (with `--tab` only) opens that tab in another space (app) or workspace (TUI); in the app it is checked against this host's herdr-app window when that window shows the caller. Nested subtasks are rejected, and `--subtask-of` roots stay `unit` or `driver`.
 
 Upgrading from 1.x: pass `--tab <worktree>` to existing root lane commands. Older lanes keep running, but only roots started with 2.x can host `--subtask-of` panes.
 
@@ -235,7 +236,7 @@ The line is typed into the pane's interactive shell with `herdr pane run`, which
 
 ### Model routing
 
-`--task <class>` selects a tier per launch. Root drivers default to `complex`; root units and subtasks default to `simple`. Ordinary launches without either routing flag keep their existing model. An explicit `--model <id>` wins over the task class; `--model default` opts out of routing and leaves model choice to the harness or custom launcher.
+`--task <class>` selects a tier per launch. Root drivers and orchestrators default to `complex`; root units and subtasks default to `simple`. Ordinary launches without either routing flag keep their existing model. An explicit `--model <id>` wins over the task class; `--model default` opts out of routing and leaves model choice to the harness or custom launcher.
 
 | Class | Use | Tier | Claude Code | Codex |
 |---|---|---|---|---|

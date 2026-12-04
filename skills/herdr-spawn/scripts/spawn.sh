@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>]
+# Usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver|orchestrator>] | --subtask-of <root>] [--goal <objective>]
 #                 [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]
 # Splits a sibling pane, types the agent's launch line into its interactive shell (so wrappers, aliases and
 # functions apply, and `$(cat file)` expands there), waits for Herdr to detect the agent, names it, and prints
@@ -11,7 +11,7 @@
 # --tab <dir> (before the positionals, not with <pane-id> <right|down>) opens a new tab with cwd <dir> instead.
 # --space <id> (with --tab only) opens that tab in another space (app) or workspace (TUI); in the app it is checked
 # against this host's herdr-app window when that window shows the caller.
-# --lane <unit|driver> (before the positionals, needs HERDR_PANE_ID, or HC_TERMINAL_ID in the app) registers the
+# --lane <unit|driver|orchestrator> (before the positionals, needs HERDR_PANE_ID, or HC_TERMINAL_ID in the app) registers the
 # child as a lane of the calling pane: LANE_MODE and LANE_COORDINATOR are exported in its shell, its pane gets
 # lane_of, lane_mode and lane_state metadata tokens, and lanes-watch.sh runs for the caller (lane.sh is the lane's
 # side of the protocol).
@@ -82,7 +82,7 @@ pick() {
       end'
 }
 
-usage="usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver>] | --subtask-of <root>] [--goal <objective>] [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]"
+usage="usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver|orchestrator>] | --subtask-of <root>] [--goal <objective>] [--task <class>] [--model <id|default>] <agent> <name> <prompt-file> [<pane-id> <right|down>]"
 tabpath="" tabdir="" lane="" goal="" root_ref="" task_class="" model_option="" space_option=""
 model_pattern='^[A-Za-z0-9][A-Za-z0-9._+@:-]*(/[A-Za-z0-9][A-Za-z0-9._+@:-]*)*$'
 valid_model() { local LC_ALL=C; [[ $1 =~ $model_pattern ]]; }
@@ -96,7 +96,10 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --lane)
       [ $# -ge 5 ] || die "$usage"
-      case $2 in unit|driver) lane=$2 ;; *) die "--lane mode must be unit or driver, got: $2" ;; esac
+      case $2 in unit|driver|orchestrator) lane=$2 ;; *) die "--lane mode must be unit, driver, or orchestrator, got: $2" ;; esac
+      if [ "$lane" = orchestrator ] && [ -n "${LANE_MODE:-}" ]; then
+        die "a lane cannot start an orchestrator lane; spawn unit or driver lanes"
+      fi
       shift 2 ;;
     --goal)
       [ $# -ge 5 ] || die "$usage"
@@ -196,7 +199,7 @@ fi
 
 explicit_task=$task_class
 case "$task_class:$lane" in
-  :driver) task_class=complex ;;
+  :driver|:orchestrator) task_class=complex ;;
   :unit) task_class=simple ;;
 esac
 model=
@@ -582,7 +585,10 @@ name_opencode() {
 prepare_launch() {
   if [ -n "$lane" ]; then
     # Before the child's color is chosen, so that it avoids this one. Nothing in it may fail the spawn.
-    request_identity || true
+    # An orchestrator is itself a lane: keep its own session name and color.
+    if [ -z "${LANE_MODE:-}" ]; then
+      request_identity || true
+    fi
     create_goal_manifest
     # The same private, unique directory holds the brief and any generated config.
     promptfile=$goal_dir/brief.md
@@ -590,6 +596,7 @@ prepare_launch() {
     protocol=$(cat "$scriptdir/../lane-protocol.md")
     protocol=${protocol//LANE_SH/$scriptdir/lane.sh}
     protocol=${protocol//HEAVY_SH/$scriptdir/heavy.sh}
+    protocol=${protocol//SPAWN_SH/$scriptdir/spawn.sh}
     (
       umask 077
       {

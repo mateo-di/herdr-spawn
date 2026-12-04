@@ -250,3 +250,9 @@ test('coordinator-ask leaves an asked marker only when it denies', async t => {
   await expectDeny(f, ['w1']);
   await access(marker);
 });
+
+test('coordinator-ask denies for an orchestrator lane that is still working', async t => {
+  const f = await fixture(t);
+  await f.setDb({ agents: [{ name: 'orch-1', tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } }] });
+  await expectDeny(f, ['orch-1']);
+});
