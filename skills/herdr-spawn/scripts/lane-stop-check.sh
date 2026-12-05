@@ -38,15 +38,15 @@ asked=$state/asked-${pane//[!A-Za-z0-9_-]/_}
 
 own_lanes() {
   "$dir/lanes-of.sh" "$mode" "$pane" | jq -rs '
-    ([.[] | select(.l.lane_state == "working")] | length) as $working
+    ([.[] | select(.state == "live" and .l.lane_state == "working")] | length) as $working
     | ([.[] | select(.l.lane_state == "escalated")] | map("\(.name):\(.l.lane_report // "-")") | join(",") | gsub("\\s"; "_") | if . == "" then "-" else . end) as $ekey
     | ([.[] | select(.l.lane_state == "escalated")] | map(.shown) | join(", ")) as $enames
     | "\($working) \($ekey) \($enames)"
   '
 }
 
-hold_for() {
-  reason="Lanes waiting on your answer: $1. Answer each with: $dir/lane.sh reply <lane> \"<answer>\". Ask the human first only if the decision is critical and was never settled."
+hold_for() { # <names> <last sentence>
+  reason="Lanes waiting on your answer: $1. Answer each with: $dir/lane.sh reply <lane> \"<answer>\". $2"
 }
 
 reason='' report=-
@@ -73,7 +73,7 @@ if [ -n "$lane" ]; then
       read -r working ekey waiting < <(own_lanes) || { working=0; ekey=-; waiting=''; }
       if [ -n "$waiting" ]; then
         report=$ekey
-        hold_for "$waiting"
+        hold_for "$waiting" "If only the human can decide, escalate it to your coordinator with: $dir/lane.sh escalate \"<one-line summary>\" <question file>."
       elif [ "$working" -gt 0 ]; then
         reason=''
       fi
@@ -89,7 +89,7 @@ else
   # The waiting lanes' reports are the count's key, so a new escalation gets fresh blocks. The key is read back
   # as one word, so it keeps no whitespace from a name or report.
   read -r _ report waiting < <(own_lanes) || report=- waiting=''
-  [ -z "$waiting" ] || hold_for "$waiting"
+  [ -z "$waiting" ] || hold_for "$waiting" "Ask the human first only if the decision is critical and was never settled."
 fi
 
 if [ -z "$reason" ]; then rm -f "$count"; exit 0; fi

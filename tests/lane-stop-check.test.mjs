@@ -40,7 +40,7 @@ if (a === 'ls') {
   if ((db.arrayGet || []).includes(b)) { process.stdout.write('[]'); process.exit(0); }
   const t = (db.terminals || []).find(t => t.address === b);
   if (!t) process.exit(1);
-  out({ name: t.name, labels: t.labels || {} });
+  out({ name: t.name, labels: t.labels || {}, state: t.state });
 } else {
   process.exit(1);
 }
@@ -250,6 +250,8 @@ test('lane-stop-check blocks an orchestrator TUI lane when its own lane is escal
   ] });
   const { stdout } = await f.runCheck();
   assert.match(stdout, /^Lanes waiting on your answer: esc\./);
+  assert.doesNotMatch(stdout, /Ask the human/);
+  assert.match(stdout, /escalate it to your coordinator/);
 });
 
 test('lane-stop-check blocks an orchestrator TUI lane with no own lanes using the lane reason', async t => {
@@ -277,12 +279,24 @@ test('lane-stop-check blocks an orchestrator app lane when its own lane is escal
   ] });
   const { stdout } = await f.runCheck(orchAppEnv);
   assert.match(stdout, /^Lanes waiting on your answer: child\./);
+  assert.doesNotMatch(stdout, /Ask the human/);
+  assert.match(stdout, /escalate it to your coordinator/);
 });
 
 test('lane-stop-check blocks an orchestrator app lane with no own lanes using the lane reason', async t => {
   const f = await fixture(t);
   await f.setDb({ pane: {}, agents: [], terminals: [
     { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+  ] });
+  const { stdout } = await f.runCheck(orchAppEnv);
+  assert.match(stdout, /^You are a lane and have not reported yet\./);
+});
+
+test('lane-stop-check does not let an orchestrator stop for an own lane whose terminal is not live', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+    { address: 'child', name: 'child', parent: 'orch', state: 'finished', labels: { lane_of: 'orch', lane_mode: 'unit', lane_state: 'working', lane_report: 'c1' } },
   ] });
   const { stdout } = await f.runCheck(orchAppEnv);
   assert.match(stdout, /^You are a lane and have not reported yet\./);

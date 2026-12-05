@@ -86,6 +86,18 @@ usage="usage: spawn.sh [--tab <dir> [--space <id>] [--lane <unit|driver|orchestr
 tabpath="" tabdir="" lane="" goal="" root_ref="" task_class="" model_option="" space_option=""
 model_pattern='^[A-Za-z0-9][A-Za-z0-9._+@:-]*(/[A-Za-z0-9][A-Za-z0-9._+@:-]*)*$'
 valid_model() { local LC_ALL=C; [[ $1 =~ $model_pattern ]]; }
+# A Herdr restart drops LANE_MODE, so the caller's own pane tokens or terminal labels also tell a lane from a
+# coordinator: the same lane_of and lane_mode pair lane-stop-check.sh trusts. A failing CLI means not a lane.
+caller_is_lane() {
+  local pair='(.lane_of // "" | test("^[A-Za-z0-9][A-Za-z0-9_:.-]*$")) and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator")'
+  if [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    herdr agent get "$HERDR_PANE_ID" 2>/dev/null | jq -e ".result.agent.tokens | $pair" >/dev/null 2>&1
+  elif [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
+    hc get "$HC_TERMINAL_ID" --json 2>/dev/null | jq -e ".labels | $pair" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
 absolute_dir() { CDPATH='' cd "$@" && printf '%s.' "$PWD"; }
 while [ $# -gt 0 ]; do
   case $1 in
@@ -97,7 +109,8 @@ while [ $# -gt 0 ]; do
     --lane)
       [ $# -ge 5 ] || die "$usage"
       case $2 in unit|driver|orchestrator) lane=$2 ;; *) die "--lane mode must be unit, driver, or orchestrator, got: $2" ;; esac
-      if [ "$lane" = orchestrator ] && [ -n "${LANE_MODE:-}" ]; then
+      # A cooperative cap on nesting: the env var is gone after a Herdr restart, so the caller's own record counts too.
+      if [ "$lane" = orchestrator ] && { [ -n "${LANE_MODE:-}" ] || caller_is_lane; }; then
         die "a lane cannot start an orchestrator lane; spawn unit or driver lanes"
       fi
       shift 2 ;;
@@ -586,7 +599,7 @@ prepare_launch() {
   if [ -n "$lane" ]; then
     # Before the child's color is chosen, so that it avoids this one. Nothing in it may fail the spawn.
     # An orchestrator is itself a lane: keep its own session name and color.
-    [ -n "${LANE_MODE:-}" ] || request_identity || true
+    [ "${LANE_MODE:-}" = orchestrator ] || request_identity || true
     create_goal_manifest
     # The same private, unique directory holds the brief and any generated config.
     promptfile=$goal_dir/brief.md

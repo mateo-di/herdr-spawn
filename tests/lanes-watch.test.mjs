@@ -149,3 +149,29 @@ test('a unit lane in the same situation is still reported stopped', async t => {
   const text = await waitForFile(prompt);
   assert.match(text, /\[lane unitlane\] stopped without reporting done or escalating/);
 });
+
+test('an idle orchestrator whose only own lane is escalated is reported stopped', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: null, notified: false, idle_since: 1, stopped: false },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'idle', completion_seq: 2, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'escalated' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane orch\] stopped without reporting done or escalating/);
+});
+
+test('an orchestrator working without finishing a turn is stalled even while its own lane works', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'working', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: 1, notified: false, idle_since: null, stopped: false },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'working', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'working', completion_seq: 0, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'working' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STALL_MINUTES: '1' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane orch\] working for 1 min without finishing a turn/);
+});

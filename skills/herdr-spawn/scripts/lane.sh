@@ -373,7 +373,7 @@ if [ "$cmd" = board ]; then
       def s: if . == null then null else tostring end;
       input | if (.result.agents | type) != "array" then error("no agents array") else
       (.result.agents) as $all
-      | ([$all[] | ((.tokens.lane_state // "") as $ls | select($ls == "working" or $ls == "escalated") | (.tokens.lane_of // empty))] | unique) as $busy
+      | ([$all[] | select(type == "object") | (.tokens | if type == "object" then . else {} end) | select(.lane_state == "working") | (.lane_of // empty)] | unique) as $busy
       | [$all[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
@@ -406,7 +406,7 @@ if [ "$cmd" = board ]; then
       busy=()
       while IFS= read -r oa; do
         [ -n "$oa" ] || continue
-        if "$here/lanes-of.sh" app "$oa" 2>/dev/null | jq -se 'any(.[]; .l.lane_state == "working" or .l.lane_state == "escalated")' >/dev/null; then
+        if "$here/lanes-of.sh" app "$oa" 2>/dev/null | jq -se 'any(.[]; .state == "live" and .l.lane_state == "working")' >/dev/null; then
           busy+=("$oa")
         fi
       done <<<"$orch_addrs"

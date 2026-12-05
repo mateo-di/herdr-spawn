@@ -407,3 +407,36 @@ test('board shows a working lane with its last milestone note and report path', 
   const plain = stdout.split('\n').find(l => l.includes('plainLane'));
   assert.ok(!plain.includes('/'), plain);
 });
+
+async function tuiBoard(t, db) {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-orch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const dbFile = join(root, 'db.json');
+  await writeFile(dbFile, JSON.stringify(db));
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: dbFile, HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
+  return (await run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 })).stdout;
+}
+
+const idleOrch = { pane_id: 'pOrch', name: 'orch', agent: 'claude', agent_status: 'idle',
+  tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working', lane_note: 'o', lane_report: '1-1-1', goal_startup: 'ready' } };
+
+test('board TUI shows an idle orchestrator whose only own lane is escalated as stopped', async t => {
+  const stdout = await tuiBoard(t, {
+    orch: idleOrch,
+    child: { pane_id: 'pChild', name: 'child', agent: 'claude', agent_status: 'idle',
+      tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'escalated', lane_note: 'q', lane_report: '1-1-2', goal_startup: 'ready' } },
+  });
+  const row = stdout.split('\n').find(l => l.includes(' orch '));
+  assert.match(row, /^stopped /);
+});
+
+test('board TUI survives a non-object element in the agent list', async t => {
+  const stdout = await tuiBoard(t, {
+    junk: 'garbage',
+    orch: idleOrch,
+    child: { pane_id: 'pChild', name: 'child', agent: 'claude', agent_status: 'working',
+      tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'working', lane_note: 'c', lane_report: '1-1-2', goal_startup: 'ready' } },
+  });
+  assert.match(stdout.split('\n').find(l => l.includes(' orch ')), /^waiting /);
+});
