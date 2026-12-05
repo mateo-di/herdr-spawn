@@ -193,6 +193,7 @@ case "$1:$2" in
       '{labels: {"herdr.space": $space, "herdr.tab": $tab}}'
     ;;
   get:t-child) printf '{"status":{"app":"%s","state":"%s"}}\n' "$(test-status)" "${TEST_CHILD_STATE:-idle}" ;;
+  get:t-lane) printf '%s\n' '{"labels":{"lane_of":"t-parent","lane_mode":"unit"}}' ;;
   get:done-name) printf '%s\n' '{"state":"finished"}' ;;
   get:live-name) printf '%s\n' '{"state":"live"}' ;;
   get:*) exit 3 ;;
@@ -403,6 +404,40 @@ printf '%s\n' 'PASS: a name only a finished terminal holds is reused'
 if out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" claude live-name "$tmp/prompt" 2>&1); then exit 1; fi
 [[ $out == *"agent name 'live-name' is already taken"* && ! -s $TEST_ARGS ]]
 printf '%s\n' 'PASS: a name a live terminal holds is refused before starting any terminal'
+
+: >"$TEST_ARGS"
+: >"$TEST_LABEL"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane orchestrator --goal 'Orchestrate lanes' claude orch-lane "$tmp/prompt")
+[[ $out == 't-child orch-lane test-agent idle' ]]
+grep -Fxq 'lane_mode=orchestrator' "$TEST_ARGS"
+grep -Fq -- '--model opus' "$TEST_ARGS"
+printf '%s\n' 'PASS: --lane orchestrator is accepted and defaults to complex model'
+
+: >"$TEST_ARGS"
+if out=$(LANE_MODE=unit bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane orchestrator --goal 'Orchestrate lanes' claude orch-bad "$tmp/prompt" 2>&1); then exit 1; fi
+[[ $out == *"a lane cannot start an orchestrator lane; spawn unit or driver lanes"* ]]
+[[ ! -s $TEST_ARGS ]]
+printf '%s\n' 'PASS: a lane cannot start an orchestrator lane'
+
+id_state="$tmp/id-lane-state"
+: >"$TEST_COORD_LABEL"
+LANE_MODE=orchestrator XDG_STATE_HOME="$id_state" CLAUDE_CODE_SESSION_ID=11111111-2222-4333-8444-abcdefabcdef bash "$repo/skills/herdr-spawn/scripts/spawn.sh" \
+  --tab "$tmp/work tree" --lane unit --goal 'Child lane' claude lane-child "$tmp/prompt" >/dev/null 2>"$tmp/err"
+[[ ! -s $TEST_COORD_LABEL ]]
+[[ ! -e $id_state/herdr-spawn/identity/11111111-2222-4333-8444-abcdefabcdef.json ]]
+printf '%s\n' 'PASS: an orchestrator spawning a lane does not request coordinator identity'
+
+: >"$TEST_COORD_LABEL"
+LANE_MODE=unit XDG_STATE_HOME="$id_state" bash "$repo/skills/herdr-spawn/scripts/spawn.sh" \
+  --tab "$tmp/work tree" --lane unit --goal 'Child lane' claude lane-child "$tmp/prompt" >/dev/null 2>"$tmp/err"
+grep -Fq 'lane_role=coordinator' "$TEST_COORD_LABEL"
+printf '%s\n' 'PASS: a unit lane spawning a lane still requests coordinator identity'
+
+: >"$TEST_ARGS"
+if out=$(HC_TERMINAL_ID=t-lane bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane orchestrator --goal 'Orchestrate lanes' claude orch-bad "$tmp/prompt" 2>&1); then exit 1; fi
+[[ $out == *"a lane cannot start an orchestrator lane; spawn unit or driver lanes"* ]]
+[[ ! -s $TEST_ARGS ]]
+printf '%s\n' 'PASS: a lane that lost LANE_MODE is still refused an orchestrator lane by its terminal labels'
 
 mkdir -p "$tmp/agent/skills"
 ln -s "$(cd -P -- "$repo/skills/herdr-spawn" && pwd)" "$tmp/agent/skills/herdr-spawn"

@@ -118,7 +118,7 @@ restore_one() { # <lane.json> <agents-json>
   fi
   record=$(jq -c 'select((.name | type) == "string" and (.lane_of | type) == "string"
     and (.lane_of | test("^[A-Za-z0-9][A-Za-z0-9_:.-]*$"))
-    and (.lane_mode | type) == "string" and (.lane_mode == "unit" or .lane_mode == "driver"))' \
+    and (.lane_mode | type) == "string" and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator"))' \
     "$record_file" 2>/dev/null) || record=
   if [ -z "$record" ]; then
     echo "$record_file: skipped, not a valid lane record"
@@ -372,10 +372,12 @@ if [ "$cmd" = board ]; then
     lanes_json=$(herdr agent list 2>/dev/null | jq -nc --arg c "$coordinator" '
       def s: if . == null then null else tostring end;
       input | if (.result.agents | type) != "array" then error("no agents array") else
-      [.result.agents[] | select(type == "object")
+      (.result.agents) as $all
+      | ([$all[] | select(type == "object") | (.tokens | if type == "object" then . else {} end) | select(.lane_state == "working") | (.lane_of // empty)] | unique) as $busy
+      | [$all[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
-        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s)}] end') || die "could not list agents"
+        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s), waiting_on_lanes:(($t.lane_mode | s) == "orchestrator" and (.pane_id | IN($busy[])))}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
     addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
@@ -398,7 +400,21 @@ if [ "$cmd" = board ]; then
             and (.foreground.argv | length) > 0
             and (.foreground.argv == .argv
               or ((.foreground.argv[0] // "" | split("/") | last // "" | ltrimstr("-")) != (.argv[0] // "" | split("/") | last // "")))) as $launch_live
-        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end)}]' <<<"$gets")
+        | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end), lane_mode:($l.lane_mode | s)}]' <<<"$gets")
+    orch_addrs=$(jq -r '.[] | select(.lane_mode == "orchestrator") | .at // empty' <<<"$lanes_json")
+    if [ -n "$orch_addrs" ]; then
+      busy=()
+      while IFS= read -r oa; do
+        [ -n "$oa" ] || continue
+        if "$here/lanes-of.sh" app "$oa" 2>/dev/null | jq -se 'any(.[]; .state == "live" and .l.lane_state == "working")' >/dev/null; then
+          busy+=("$oa")
+        fi
+      done <<<"$orch_addrs"
+      if [ "${#busy[@]}" -gt 0 ]; then
+        # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
+        lanes_json=$(jq -c 'map(. + {waiting_on_lanes: (.at | IN($ARGS.positional[]))})' --args "${busy[@]}" <<<"$lanes_json")
+      fi
+    fi
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
 
@@ -444,11 +460,11 @@ if [ "$cmd" = board ]; then
          elif .lane_state == "escalated" then "needs-coordinator"
          elif .goal_startup == "pending" then "starting"
          elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
-         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
+         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then (if .waiting_on_lanes then "waiting" else "stopped" end)
          elif .lane_state == "working" then "working"
          elif .lane_state == "done" then "done"
          else "unknown" end) as $status
-      | (["needs-human","needs-coordinator","exited","stopped","starting","working","done","unknown"] | index($status)) as $rank
+      | (["needs-human","needs-coordinator","exited","stopped","starting","waiting","working","done","unknown"] | index($status)) as $rank
       | (now | floor) as $now
       | (($epoch // $now)) as $sortepoch
       | (if $epoch == null then "-"
@@ -634,7 +650,7 @@ if [ "$cmd" = "done" ] || [ "$cmd" = escalate ] || [ "$cmd" = milestone ] || [ "
     info=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || info=
     if [ -n "$info" ]; then
       read -r of mode < <(jq -r '.result.agent | "\(.tokens.lane_of // "-") \(.tokens.lane_mode // "-")"' <<<"$info") || of=-
-      if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]] && { [ "$mode" = unit ] || [ "$mode" = driver ]; }; then
+      if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]] && { [ "$mode" = unit ] || [ "$mode" = driver ] || [ "$mode" = orchestrator ]; }; then
         LANE_COORDINATOR=$of LANE_MODE=$mode
       else
         session=$(jq -r '.result.agent.agent_session.value // empty' <<<"$info")

@@ -89,6 +89,10 @@ test('board TUI statuses, sort, filtering, age formats', async t => {
       tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_note: 'quiet', lane_report: `${now - 4}-7-8`, goal_startup: 'ready' } },
     startingLane: { pane_id: 'pStart', name: 'startingLane', agent: 'claude', agent_status: 'working',
       tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_note: 's', lane_report: 'start-g.abc', goal_startup: 'pending' } },
+    waitingOrch: { pane_id: 'pOrch', name: 'waitingOrch', agent: 'claude', agent_status: 'idle',
+      tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working', lane_note: 'waiting', lane_report: `${now - 8}-1-2`, goal_startup: 'ready' } },
+    orchChild: { pane_id: 'pOrchC', name: 'orchChild', agent: 'claude', agent_status: 'working',
+      tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'working', lane_note: 'child', lane_report: `${now}-1-3`, goal_startup: 'ready' } },
     workingLane: { pane_id: 'pWork', name: 'workingLane', agent: 'claude', agent_status: 'working',
       tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_note: 'w', lane_report: `${now - 5}-9-10`, goal_startup: 'ready' } },
     doneLane: { pane_id: 'pDone', name: 'doneLane', agent: 'claude', agent_status: 'idle',
@@ -125,7 +129,7 @@ test('board TUI statuses, sort, filtering, age formats', async t => {
   assert.doesNotMatch(stdout, /other/);
   // exact LANE name order: working group old before new
   const lanes = stdout.trim().split('\n').slice(1).map(l => l.trim().split(/\s+/)[1]);
-  const expected = ['needsHumanFailed', 'needsHumanBlocked', 'longEsc', 'needsCoord', 'stoppedLane', 'startingLane', 'oldWork', 'newWork', 'workingLane', 'longDone', 'emptyDone', 'dayLane', 'hrLane', 'minLane', 'secLane', 'doneLane'];
+  const expected = ['needsHumanFailed', 'needsHumanBlocked', 'longEsc', 'needsCoord', 'stoppedLane', 'startingLane', 'waitingOrch', 'oldWork', 'newWork', 'workingLane', 'longDone', 'emptyDone', 'dayLane', 'hrLane', 'minLane', 'secLane', 'doneLane'];
   assert.deepEqual(lanes, expected);
   // empty note done row ends with path and status done
   const emptyLine = stdout.split('\n').find(l => l.includes('emptyDone'));
@@ -166,6 +170,8 @@ test('board app statuses, terminal name arg, no lanes, age formats, read-only', 
       t3: { address: 't3', parent: coord, name: 'appExited', labels: { lane_of: coord, lane_mode: 'unit', lane_state: 'working', lane_note: 'x', lane_report: `${now - 20}-5-6`, goal_startup: 'ready' }, status: null, state: 'live' },
       t4: { address: 't4', parent: coord, name: 'appStopped', labels: { lane_of: coord, lane_mode: 'unit', lane_state: 'working', lane_note: 'quiet', lane_report: `${now - 120}-7-8`, goal_startup: 'ready' }, status: { state: 'idle', msg: 'still here' }, state: 'live' },
       t5: { address: 't5', parent: coord, name: 'appStarting', labels: { lane_of: coord, lane_mode: 'unit', lane_state: 'working', lane_note: 's', lane_report: 'start-g.x', goal_startup: 'pending' }, status: null, state: 'live' },
+      tOrch: { address: 'tOrch', parent: coord, name: 'appWaiting', labels: { lane_of: coord, lane_mode: 'orchestrator', lane_state: 'working', lane_note: 'orch', lane_report: `${now - 15}-1-2`, goal_startup: 'ready' }, status: { state: 'idle' }, state: 'live' },
+      tOrchChild: { address: 'tOrchC', parent: 'tOrch', name: 'orchChild', labels: { lane_of: 'tOrch', lane_mode: 'unit', lane_state: 'working', lane_note: 'child', lane_report: `${now}-1-3`, goal_startup: 'ready' }, status: { state: 'working' }, state: 'live' },
       t6: { address: 't6', parent: coord, name: 'appWorking', labels: { lane_of: coord, lane_mode: 'unit', lane_state: 'working', lane_note: 'w', lane_report: `${now - 30}-9-10`, goal_startup: 'ready' }, status: { state: 'working', msg: 'live msg' }, state: 'live' },
       t7: { address: 't7', parent: coord, name: 'appDone', labels: { lane_of: coord, lane_mode: 'unit', lane_state: 'done', lane_note: 'done note', lane_report: `/tmp/r/${now - 3600}-11-12.md`, goal_startup: 'ready' }, status: { state: 'done' }, state: 'live' },
       t8: { address: 't8', parent: 'other', name: 'otherLane', labels: { lane_of: 'other', lane_mode: 'unit', lane_state: 'working', lane_note: 'o', lane_report: `${now}-13-14`, goal_startup: 'ready' }, status: { state: 'working' }, state: 'live' },
@@ -191,7 +197,7 @@ test('board app statuses, terminal name arg, no lanes, age formats, read-only', 
   }
   // exact LANE name order: working group old before new
   const lanes = out.trim().split('\n').slice(1).map(l => l.trim().split(/\s+/)[1]);
-  const expectedApp = ['appHuman', 'appCoord', 'appExited', 'appStopped', 'appStarting', 'oldApp', 'appWorking', 'newApp', 'longDoneApp', 'doneGone', 'appDone'];
+  const expectedApp = ['appHuman', 'appCoord', 'appExited', 'appStopped', 'appStarting', 'appWaiting', 'oldApp', 'appWorking', 'newApp', 'longDoneApp', 'doneGone', 'appDone'];
   assert.deepEqual(lanes, expectedApp);
   // a lane that declared done and whose agent then quit stays done
   assert.match(out.split('\n').find(l => l.includes('doneGone')), /^done\s/);
@@ -400,4 +406,37 @@ test('board shows a working lane with its last milestone note and report path', 
   assert.ok(ms.includes(`schema migrated  ${copy}`), ms);
   const plain = stdout.split('\n').find(l => l.includes('plainLane'));
   assert.ok(!plain.includes('/'), plain);
+});
+
+async function tuiBoard(t, db) {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-orch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const dbFile = join(root, 'db.json');
+  await writeFile(dbFile, JSON.stringify(db));
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: dbFile, HERDR_ENV: '1', HERDR_PANE_ID: 'coord' };
+  return (await run('bash', [join(scripts, 'lane.sh'), 'board'], { cwd: root, env, timeout: 10000 })).stdout;
+}
+
+const idleOrch = { pane_id: 'pOrch', name: 'orch', agent: 'claude', agent_status: 'idle',
+  tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working', lane_note: 'o', lane_report: '1-1-1', goal_startup: 'ready' } };
+
+test('board TUI shows an idle orchestrator whose only own lane is escalated as stopped', async t => {
+  const stdout = await tuiBoard(t, {
+    orch: idleOrch,
+    child: { pane_id: 'pChild', name: 'child', agent: 'claude', agent_status: 'idle',
+      tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'escalated', lane_note: 'q', lane_report: '1-1-2', goal_startup: 'ready' } },
+  });
+  const row = stdout.split('\n').find(l => l.includes(' orch '));
+  assert.match(row, /^stopped /);
+});
+
+test('board TUI survives a non-object element in the agent list', async t => {
+  const stdout = await tuiBoard(t, {
+    junk: 'garbage',
+    orch: idleOrch,
+    child: { pane_id: 'pChild', name: 'child', agent: 'claude', agent_status: 'working',
+      tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'working', lane_note: 'c', lane_report: '1-1-2', goal_startup: 'ready' } },
+  });
+  assert.match(stdout.split('\n').find(l => l.includes(' orch ')), /^waiting /);
 });

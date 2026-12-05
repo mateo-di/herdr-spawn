@@ -221,6 +221,8 @@ for (const surface of ['herdr', 'hc']) {
     const originalBrief = await readFile(composed, 'utf8');
     assert.ok(originalBrief.includes(join(scripts, 'heavy.sh')));
     assert.doesNotMatch(originalBrief, /HEAVY_SH/);
+    assert.ok(originalBrief.includes(join(scripts, 'spawn.sh')));
+    assert.doesNotMatch(originalBrief, /SPAWN_SH/);
     assert.ok(originalBrief.includes(objective));
     const before = await readFile(db, 'utf8');
     await goal(id);
