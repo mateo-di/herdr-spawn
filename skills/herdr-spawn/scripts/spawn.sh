@@ -586,9 +586,7 @@ prepare_launch() {
   if [ -n "$lane" ]; then
     # Before the child's color is chosen, so that it avoids this one. Nothing in it may fail the spawn.
     # An orchestrator is itself a lane: keep its own session name and color.
-    if [ -z "${LANE_MODE:-}" ]; then
-      request_identity || true
-    fi
+    [ -n "${LANE_MODE:-}" ] || request_identity || true
     create_goal_manifest
     # The same private, unique directory holds the brief and any generated config.
     promptfile=$goal_dir/brief.md

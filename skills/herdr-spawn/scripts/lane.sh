@@ -377,7 +377,7 @@ if [ "$cmd" = board ]; then
       | [$all[] | select(type == "object")
         | (.tokens | if type == "object" then . else {} end) as $t
         | select(($t.lane_of | s) == $c)
-        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s), lane_mode:($t.lane_mode | s), waiting_on_lanes:(.pane_id as $id | (($t.lane_mode | s) == "orchestrator") and (($busy | index($id)) != null))}] end') || die "could not list agents"
+        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s), waiting_on_lanes:(($t.lane_mode | s) == "orchestrator" and (.pane_id | IN($busy[])))}] end') || die "could not list agents"
   else
     ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
     addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
@@ -403,16 +403,17 @@ if [ "$cmd" = board ]; then
         | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end), lane_mode:($l.lane_mode | s)}]' <<<"$gets")
     orch_addrs=$(jq -r '.[] | select(.lane_mode == "orchestrator") | .at // empty' <<<"$lanes_json")
     if [ -n "$orch_addrs" ]; then
-      busy_json='[]'
+      busy=()
       while IFS= read -r oa; do
         [ -n "$oa" ] || continue
         if "$here/lanes-of.sh" app "$oa" 2>/dev/null | jq -se 'any(.[]; .l.lane_state == "working" or .l.lane_state == "escalated")' >/dev/null; then
-          busy_json=$(jq -c --arg a "$oa" '. + [$a]' <<<"$busy_json")
+          busy+=("$oa")
         fi
       done <<<"$orch_addrs"
-      lanes_json=$(jq -c --argjson busy "$busy_json" 'map(.at as $a | . + {waiting_on_lanes: ((.lane_mode == "orchestrator") and (($busy | index($a)) != null))})' <<<"$lanes_json")
-    else
-      lanes_json=$(jq -c 'map(. + {waiting_on_lanes: false})' <<<"$lanes_json")
+      if [ "${#busy[@]}" -gt 0 ]; then
+        # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
+        lanes_json=$(jq -c 'map(. + {waiting_on_lanes: (.at | IN($ARGS.positional[]))})' --args "${busy[@]}" <<<"$lanes_json")
+      fi
     fi
   fi
   unread="lane.sh: could not read $failed of $total lane terminals"
@@ -459,8 +460,7 @@ if [ "$cmd" = board ]; then
          elif .lane_state == "escalated" then "needs-coordinator"
          elif .goal_startup == "pending" then "starting"
          elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
-         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") and .lane_mode == "orchestrator" and .waiting_on_lanes then "waiting"
-         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then "stopped"
+         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then (if .waiting_on_lanes then "waiting" else "stopped" end)
          elif .lane_state == "working" then "working"
          elif .lane_state == "done" then "done"
          else "unknown" end) as $status

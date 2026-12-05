@@ -418,15 +418,12 @@ if out=$(LANE_MODE=unit bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "
 [[ ! -s $TEST_ARGS ]]
 printf '%s\n' 'PASS: a lane cannot start an orchestrator lane'
 
-save_state=$XDG_STATE_HOME
-save_me_state="$tmp/id-lane-state"
-export XDG_STATE_HOME="$save_me_state"
+id_state="$tmp/id-lane-state"
 : >"$TEST_COORD_LABEL"
-LANE_MODE=unit CLAUDE_CODE_SESSION_ID=11111111-2222-4333-8444-abcdefabcdef bash "$repo/skills/herdr-spawn/scripts/spawn.sh" \
+LANE_MODE=unit XDG_STATE_HOME="$id_state" CLAUDE_CODE_SESSION_ID=11111111-2222-4333-8444-abcdefabcdef bash "$repo/skills/herdr-spawn/scripts/spawn.sh" \
   --tab "$tmp/work tree" --lane unit --goal 'Child lane' claude lane-child "$tmp/prompt" >/dev/null 2>"$tmp/err"
 [[ ! -s $TEST_COORD_LABEL ]]
-[[ ! -e $save_me_state/herdr-spawn/identity/11111111-2222-4333-8444-abcdefabcdef.json ]]
-export XDG_STATE_HOME="$save_state"
+[[ ! -e $id_state/herdr-spawn/identity/11111111-2222-4333-8444-abcdefabcdef.json ]]
 printf '%s\n' 'PASS: a lane spawning a lane does not request coordinator identity'
 
 mkdir -p "$tmp/agent/skills"

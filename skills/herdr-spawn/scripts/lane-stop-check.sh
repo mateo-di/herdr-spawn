@@ -30,9 +30,24 @@ else
   exit 0
 fi
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+mode=tui
+[ "$app" = 0 ] || mode=app
 state=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
 count=$state/stopblock-${pane//[!A-Za-z0-9_-]/_}
 asked=$state/asked-${pane//[!A-Za-z0-9_-]/_}
+
+own_lanes() {
+  "$dir/lanes-of.sh" "$mode" "$pane" | jq -rs '
+    ([.[] | select(.l.lane_state == "working")] | length) as $working
+    | ([.[] | select(.l.lane_state == "escalated")] | map("\(.name):\(.l.lane_report // "-")") | join(",") | gsub("\\s"; "_") | if . == "" then "-" else . end) as $ekey
+    | ([.[] | select(.l.lane_state == "escalated")] | map(.shown) | join(", ")) as $enames
+    | "\($working) \($ekey) \($enames)"
+  '
+}
+
+hold_for() {
+  reason="Lanes waiting on your answer: $1. Answer each with: $dir/lane.sh reply <lane> \"<answer>\". Ask the human first only if the decision is critical and was never settled."
+}
 
 reason='' report=-
 lane=${LANE_MODE:-}
@@ -52,23 +67,16 @@ if [ -n "$lane" ]; then
       jq -r '.result.agent.tokens | "\(.lane_state // "-") \(.lane_report // "-")"') || st=-
   fi
   if [ "$st" = working ] && [ -z "${LANE_PENDING:-}" ]; then
+    reason="You are a lane and have not reported yet. If your goal's done criterion holds and you verified it, write the full report to a file outside your repo, then run: $dir/lane.sh done \"<one-line summary>\" <report file>. If you are blocked on something only your coordinator can decide, write the full question with options and your recommendation to a file, then run: $dir/lane.sh escalate \"<one-line summary>\" <question file>. Otherwise keep working toward the goal."
     if [ "$lane" = orchestrator ]; then
-      mode=tui
-      if [ "$app" = 1 ]; then mode=app; fi
-      read -r orch_working report waiting < <("$dir/lanes-of.sh" "$mode" "$pane" | jq -rs '
-        [.[] | select(.l.lane_state == "escalated")] as $e
-        | ([.[] | select(.l.lane_state == "working")] | length) as $w
-        | "\($w) \( $e | map("\(.name):\(.l.lane_report // "-")") | join(",") | gsub("\\s"; "_") | if . == "" then "-" else . end) \( $e | map(.shown) | join(", ") )"') ||
-        { orch_working=0; report=-; waiting=''; }
+      # An orchestrator may stop while its own lanes are working; only escalated own lanes hold it.
+      read -r working ekey waiting < <(own_lanes) || { working=0; ekey=-; waiting=''; }
       if [ -n "$waiting" ]; then
-        reason="Lanes waiting on your answer: $waiting. Answer each with: $dir/lane.sh reply <lane> \"<answer>\". Ask the human first only if the decision is critical and was never settled."
-      elif [ "${orch_working:-0}" -gt 0 ] 2>/dev/null; then
+        report=$ekey
+        hold_for "$waiting"
+      elif [ "$working" -gt 0 ]; then
         reason=''
-      else
-        reason="You are a lane and have not reported yet. If your goal's done criterion holds and you verified it, write the full report to a file outside your repo, then run: $dir/lane.sh done \"<one-line summary>\" <report file>. If you are blocked on something only your coordinator can decide, write the full question with options and your recommendation to a file, then run: $dir/lane.sh escalate \"<one-line summary>\" <question file>. Otherwise keep working toward the goal."
       fi
-    else
-      reason="You are a lane and have not reported yet. If your goal's done criterion holds and you verified it, write the full report to a file outside your repo, then run: $dir/lane.sh done \"<one-line summary>\" <report file>. If you are blocked on something only your coordinator can decide, write the full question with options and your recommendation to a file, then run: $dir/lane.sh escalate \"<one-line summary>\" <question file>. Otherwise keep working toward the goal."
     fi
   fi
 elif [ -e "$asked" ] && [ -n "$(find "$asked" -mmin -10 2>/dev/null)" ]; then
@@ -80,14 +88,8 @@ else
   [ ! -e "$asked" ] || rm -f "$asked"
   # The waiting lanes' reports are the count's key, so a new escalation gets fresh blocks. The key is read back
   # as one word, so it keeps no whitespace from a name or report.
-  mode=tui
-  if [ "$app" = 1 ]; then mode=app; fi
-  read -r report waiting < <("$dir/lanes-of.sh" "$mode" "$pane" | jq -rs '
-    [.[] | select(.l.lane_state == "escalated")]
-    | "\(map("\(.name):\(.l.lane_report // "-")") | join(",") | gsub("\\s"; "_") | if . == "" then "-" else . end) \(map(.shown) | join(", "))"') ||
-    report=- waiting=''
-  [ -z "$waiting" ] ||
-    reason="Lanes waiting on your answer: $waiting. Answer each with: $dir/lane.sh reply <lane> \"<answer>\". Ask the human first only if the decision is critical and was never settled."
+  read -r _ report waiting < <(own_lanes) || report=- waiting=''
+  [ -z "$waiting" ] || hold_for "$waiting"
 fi
 
 if [ -z "$reason" ]; then rm -f "$count"; exit 0; fi
