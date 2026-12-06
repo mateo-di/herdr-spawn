@@ -431,7 +431,7 @@ cmd_post() {
     pinfo=$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null) || pinfo=
     if [ -n "$pinfo" ]; then
       read -r of pmode < <(jq -r '.result.agent | "\(.tokens.lane_of // "-") \(.tokens.lane_mode // "-")"' <<<"$pinfo") || of=-
-      if match_re_c "$of" "$of_re" && { [ "$pmode" = unit ] || [ "$pmode" = driver ]; }; then
+      if match_re_c "$of" "$of_re" && { [ "$pmode" = unit ] || [ "$pmode" = driver ] || [ "$pmode" = orchestrator ]; }; then
         LANE_COORDINATOR=$of
         LANE_MODE=$pmode
       fi
@@ -455,7 +455,7 @@ cmd_post() {
     if [ -z "${LANE_MODE:-}" ]; then
       local app_mode
       app_mode=$(jq -r '.labels.lane_mode // empty' <<<"$sinfo" 2>/dev/null) || app_mode=
-      if [ "$app_mode" = unit ] || [ "$app_mode" = driver ]; then
+      if [ "$app_mode" = unit ] || [ "$app_mode" = driver ] || [ "$app_mode" = orchestrator ]; then
         LANE_MODE=$app_mode
       fi
     fi

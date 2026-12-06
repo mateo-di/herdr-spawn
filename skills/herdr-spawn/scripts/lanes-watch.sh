@@ -11,8 +11,11 @@
 #   stopped   a lane whose state is still working has had an idle or done agent for ${HERDR_SPAWN_STOP_GRACE:-60}
 #             seconds: it went quiet without reporting. The grace absorbs a stop hook, goal judge or plugin that
 #             re-prompts the lane at the end of a turn; once per idle stretch, and a lane first seen idle counts.
+#             An orchestrator lane waiting on its own working lanes is not treated as stopped; an escalated
+#             own lane waits on the orchestrator, so an idle orchestrator holding one is stopped.
 #   stalled   a lane has been working for ${HERDR_SPAWN_STALL_MINUTES:-30} minutes without finishing a turn (herdr's
-#             completion_seq counter not rising); once per stretch.
+#             completion_seq counter not rising); once per stretch. An orchestrator is
+#             stalled like any lane, whatever its own lanes do.
 #   blocked   a lane entered blocked (first seen blocked included).
 #   exited    a lane's pane vanished.
 #   lost      a lane's name and lane tokens vanished but its pane still runs an agent (a Herdr restart); restore it.
@@ -65,13 +68,15 @@ log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 # Adds the bookkeeping to a current snapshot. since/notified: the stall stretch (a lane whose state is working
 # and whose agent is working with an unchanged completion_seq; since is null outside one, notified once it has
 # lasted the stall threshold). idle_since/stopped: the idle stretch (state working, agent idle or done; stopped
-# once it has lasted the grace). Args: previous snapshot, current snapshot, now.
+# once it has lasted the grace). A lane whose snapshot `waiting` is set (an orchestrator with a working own lane)
+# gets no idle stretch; its stall stretch does not depend on that. Args: previous snapshot, current snapshot, now.
 track() {
   jq -c --argjson prev "$1" --argjson now "$3" --argjson stall "$stall" --argjson grace "$grace" '
     ($prev | map({key: .pane_id, value: .}) | from_entries) as $p
     | map($p[.pane_id] as $o
+      | .waiting as $waiting
       | (.state == "working" and (.agent_status | IN("working", "unknown"))) as $on
-      | (.state == "working" and (.agent_status | IN("idle", "done"))) as $idle
+      | (.state == "working" and (.agent_status | IN("idle", "done")) and ($waiting | not)) as $idle
       | (if $on then (if $o.since != null and $o.completion_seq == .completion_seq then $o.since else $now end)
          else null end) as $since
       | (if $idle then ($o.idle_since // $now) else null end) as $isince
@@ -126,7 +131,7 @@ fresh_text() {
      | ($cur | map(select(.pane_id == $f[1]))[0]) as $l
      | select(if $f[0] == "escalation" then $l != null and $l.state == "escalated" and $l.report == $f[2]
               elif $f[0] == "milestone" then $l != null and $l.report == $f[2]
-              elif $f[0] == "stopped" then $l != null and $l.state == "working" and ($l.agent_status | IN("idle", "done"))
+              elif $f[0] == "stopped" then $l != null and $l.state == "working" and ($l.agent_status | IN("idle", "done")) and ($l.waiting | not)
               elif $f[0] == "stalled" then $l != null and $l.state == "working"
               elif $f[0] == "lost" then $l == null
               else true end)
@@ -372,8 +377,10 @@ while :; do
   fi
   failures=0
   if raw=$(herdr agent list 2>/dev/null) && cur=$(jq -c --arg c "$coord" '
-      [.result.agents[] | select(.tokens.lane_of == $c)
-       | {name, pane_id, agent, agent_status, completion_seq, mode: .tokens.lane_mode, state: .tokens.lane_state, note: .tokens.lane_note, report: .tokens.lane_report}]' <<<"$raw") &&
+      ([.result.agents[] | select(.tokens.lane_state == "working") | .tokens.lane_of // empty] | unique) as $busy
+      | [.result.agents[] | select(.tokens.lane_of == $c)
+       | {name, pane_id, agent, agent_status, completion_seq, mode: .tokens.lane_mode, state: .tokens.lane_state, note: .tokens.lane_note, report: .tokens.lane_report,
+          waiting: (.tokens.lane_mode == "orchestrator" and (.pane_id | IN($busy[])))}]' <<<"$raw") &&
      [ -n "$cur" ] && cur=$(track "$prev" "$cur" "$(date +%s)"); then
     # A lane missing from the snapshot whose pane still lists an agent only lost its name and tokens (a Herdr
     # restart resumes the agent); a pane left open by an agent that quit lists none, so that lane exited.

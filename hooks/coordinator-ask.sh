@@ -23,7 +23,7 @@ else
   exit 0
 fi
 lanes=$("$(dirname -- "$0")/../skills/herdr-spawn/scripts/lanes-of.sh" "$mode" "$pane" | jq -r '
-  select((.l.lane_mode == "unit" or .l.lane_mode == "driver") and (.l.lane_state == "working" or .l.lane_state == "escalated"))
+  select((.l.lane_mode == "unit" or .l.lane_mode == "driver" or .l.lane_mode == "orchestrator") and (.l.lane_state == "working" or .l.lane_state == "escalated"))
   | .shown') || exit 0
 [ -n "$lanes" ] || exit 0
 

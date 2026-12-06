@@ -51,7 +51,7 @@ async function waitForFile(path, timeout = 10_000) {
   assert.fail(`Timed out waiting for ${path}`);
 }
 
-async function fixture(t, agents, queued) {
+async function fixture(t, agents, queued, { prev = previous, env: extraEnv = {} } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'lanes-watch-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const herdr = join(root, 'herdr');
@@ -60,7 +60,7 @@ async function fixture(t, agents, queued) {
   const stateRoot = join(root, 'state');
   const state = join(stateRoot, 'herdr-spawn');
   await mkdir(state, { recursive: true });
-  await writeFile(join(state, 'seen-coord.json'), JSON.stringify(previous));
+  await writeFile(join(state, 'seen-coord.json'), JSON.stringify(prev));
   if (queued) await writeFile(join(state, 'queue-coord.txt'), queued);
   const agentList = join(root, 'agents.json');
   const prompt = join(root, 'prompt.txt');
@@ -72,6 +72,7 @@ async function fixture(t, agents, queued) {
     HERDR_SPAWN_WATCH_INTERVAL: '1',
     FAKE_AGENT_LIST: agentList,
     FAKE_PROMPT_FILE: prompt,
+    ...extraEnv,
   };
   const proc = spawn('bash', [watch, 'coord'], { cwd: root, env, stdio: 'ignore' });
   t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill(); });
@@ -105,4 +106,72 @@ test('a queued lost notice is dropped once the lane is back in the snapshot', as
   const text = await waitForFile(prompt);
   assert.match(text, /\[lane gone\] exited/);
   assert.doesNotMatch(text, /lost its name/);
+});
+
+test('orchestrator waiting on a working child is not reported stopped', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: null, notified: false, idle_since: 1, stopped: false },
+    { name: 'gone', pane_id: 'w1:p3', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: null },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'working', completion_seq: 0, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'working' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane gone\] exited/);
+  assert.doesNotMatch(text, /\[lane orch\] stopped/);
+});
+
+test('orchestrator is reported stopped after its child is done and grace passes', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: null, notified: false, idle_since: null, stopped: false },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'idle', completion_seq: 2, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'done' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane orch\] stopped without reporting done or escalating/);
+});
+
+test('a unit lane in the same situation is still reported stopped', async t => {
+  const prev = [
+    { name: 'unitlane', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, mode: 'unit', state: 'working', note: null, report: null, since: null, notified: false, idle_since: 1, stopped: false },
+    { name: 'gone', pane_id: 'w1:p3', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: null },
+  ];
+  const agents = { result: { agents: [
+    { name: 'unitlane', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'working', completion_seq: 0, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'working' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane unitlane\] stopped without reporting done or escalating/);
+});
+
+test('an idle orchestrator whose only own lane is escalated is reported stopped', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: null, notified: false, idle_since: 1, stopped: false },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'idle', completion_seq: 2, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'escalated' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane orch\] stopped without reporting done or escalating/);
+});
+
+test('an orchestrator working without finishing a turn is stalled even while its own lane works', async t => {
+  const prev = [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'working', completion_seq: 1, mode: 'orchestrator', state: 'working', note: null, report: null, since: 1, notified: false, idle_since: null, stopped: false },
+  ];
+  const agents = { result: { agents: [
+    { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'working', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } },
+    { name: 'child', pane_id: 'w1:p11', agent: 'claude', agent_status: 'working', completion_seq: 0, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state: 'working' } },
+  ] } };
+  const { prompt } = await fixture(t, agents, undefined, { prev, env: { HERDR_SPAWN_STALL_MINUTES: '1' } });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane orch\] working for 1 min without finishing a turn/);
 });

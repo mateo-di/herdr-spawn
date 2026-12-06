@@ -40,7 +40,7 @@ if (a === 'ls') {
   if ((db.arrayGet || []).includes(b)) { process.stdout.write('[]'); process.exit(0); }
   const t = (db.terminals || []).find(t => t.address === b);
   if (!t) process.exit(1);
-  out({ name: t.name, labels: t.labels || {} });
+  out({ name: t.name, labels: t.labels || {}, state: t.state });
 } else {
   process.exit(1);
 }
@@ -229,4 +229,75 @@ test('lane-stop.sh lets a restored lane stop while background work runs, and blo
   });
   assert.equal(await stop('{"session_id":"s1","background_tasks":[{"type":"shell","status":"running"}]}'), '');
   assert.equal(JSON.parse(await stop('{"session_id":"s1","background_tasks":[]}')).decision, 'block');
+});
+
+const orchTokens = { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working', lane_report: 'r1' };
+const orchAppEnv = { HERDR_ENV: '0', HC_TERMINAL_ID: 'orch', LANE_MODE: 'orchestrator', LANE_COORDINATOR: 'coord' };
+
+test('lane-stop-check lets an orchestrator TUI lane stop while its own lane is working', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: orchTokens, agents: [
+    { name: 'child', pane_id: 'p-child', tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'working', lane_report: 'c1' } },
+  ] });
+  const { stdout } = await f.runCheck();
+  assert.equal(stdout, '');
+});
+
+test('lane-stop-check blocks an orchestrator TUI lane when its own lane is escalated', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: orchTokens, agents: [
+    { name: 'esc', pane_id: 'p-child', tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'escalated', lane_report: 'q1' } },
+  ] });
+  const { stdout } = await f.runCheck();
+  assert.match(stdout, /^Lanes waiting on your answer: esc\./);
+  assert.doesNotMatch(stdout, /Ask the human/);
+  assert.match(stdout, /escalate it to your coordinator/);
+});
+
+test('lane-stop-check blocks an orchestrator TUI lane with no own lanes using the lane reason', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: orchTokens, agents: [] });
+  const { stdout } = await f.runCheck();
+  assert.match(stdout, /^You are a lane and have not reported yet\./);
+});
+
+test('lane-stop-check lets an orchestrator app lane stop while its own lane is working', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+    { address: 'child', name: 'child', parent: 'orch', labels: { lane_of: 'orch', lane_mode: 'unit', lane_state: 'working', lane_report: 'c1' } },
+  ] });
+  const { stdout } = await f.runCheck(orchAppEnv);
+  assert.equal(stdout, '');
+});
+
+test('lane-stop-check blocks an orchestrator app lane when its own lane is escalated', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+    { address: 'child', name: 'child', parent: 'orch', labels: { lane_of: 'orch', lane_mode: 'unit', lane_state: 'escalated', lane_report: 'q1' } },
+  ] });
+  const { stdout } = await f.runCheck(orchAppEnv);
+  assert.match(stdout, /^Lanes waiting on your answer: child\./);
+  assert.doesNotMatch(stdout, /Ask the human/);
+  assert.match(stdout, /escalate it to your coordinator/);
+});
+
+test('lane-stop-check blocks an orchestrator app lane with no own lanes using the lane reason', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+  ] });
+  const { stdout } = await f.runCheck(orchAppEnv);
+  assert.match(stdout, /^You are a lane and have not reported yet\./);
+});
+
+test('lane-stop-check does not let an orchestrator stop for an own lane whose terminal is not live', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens },
+    { address: 'child', name: 'child', parent: 'orch', state: 'finished', labels: { lane_of: 'orch', lane_mode: 'unit', lane_state: 'working', lane_report: 'c1' } },
+  ] });
+  const { stdout } = await f.runCheck(orchAppEnv);
+  assert.match(stdout, /^You are a lane and have not reported yet\./);
 });
