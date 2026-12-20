@@ -259,8 +259,8 @@ export TEST_TIMEOUTS="$tmp/timeouts"
 export PATH="$tmp/bin:$tmp/timeout:$PATH" HERDR_ENV=0 HC_TERMINAL_ID=t-parent SHELL="$tmp/bin/test-shell" HOME="$tmp/home"
 export TEST_RC="$tmp/rc" TEST_CALLS="$tmp/calls" TEST_PANE="$tmp/pane" TEST_STATUS="$tmp/status"
 export TEST_INPUT="$tmp/input" TEST_SHELLS="$tmp/shells"
-unset CLAUDE_CODE_SESSION_ID OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT HERDR_SPAWN_SESSION_NAME \
-  HERDR_PANE_ID HERDR_WORKSPACE_ID
+unset CLAUDE_CODE_SESSION_ID OPENCODE_SESSION_ID OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT \
+  HERDR_SPAWN_SESSION_NAME HERDR_PANE_ID HERDR_WORKSPACE_ID
 export TEST_SPACE=sp-parent TEST_TAB=tb-parent TEST_ARGS="$tmp/args"
 export TEST_LABEL="$tmp/label" TEST_COORD_LABEL="$tmp/coord-label" TEST_UI="$tmp/ui" TEST_UI_SHOWS_TAB=1 TEST_RENAME_FAIL=0
 export HERDR_SPAWN_CONFIG="$tmp/no-config" XDG_STATE_HOME="$tmp/state"
@@ -878,9 +878,16 @@ check_opencode() {
     and (.[0].config | endswith("/opencode.json")) and .[0].config == .[1].config'
   run_spawn "${lane[@]}" opencode oc-lane "$prompt"
   calls --arg dir "$dir" --arg config "$(goal_dir)/opencode.json" --rawfile composed "$(goal_dir)/brief.md" "$jq_defs"'
-    parsed | map(.argv) == [["api", "--standalone", "session.create", "--data", created("lane-oc-lane")],
-      ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", ($composed | sub("\n+$"; ""))]]
-    and all(.[]; .config == $config)'
+    parsed as $calls
+    | ($calls[0].argv[-1]) as $data
+    | ($calls | map(.argv) == [
+        ["api", "--standalone", "session.create", "--data", $data],
+        ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", ($composed | sub("\n+$"; ""))]])
+      and ($data == ({title: "lane-oc-lane", location: {directory: $dir}}
+        + {metadata: {herdrSpawn: {role: "unit", color: $data.metadata.herdrSpawn.color}}}))
+      and (["blue", "green", "cyan", "purple", "pink", "yellow", "red"]
+        | index($data.metadata.herdrSpawn.color) != null)
+      and ($calls | all(.[]; .config == $config))'
 }
 oc_response() { # <id> <title> <directory>
   jq -cn --arg id "$1" --arg title "$2" --arg directory "$3" '{data: {$id, $title, location: {$directory}}}'
@@ -913,6 +920,40 @@ mkdir "$tmp/oc \"dir\" 'with' \$HOME; (x)"
 ln -s "$tmp/oc \"dir\" 'with' \$HOME; (x)" "$tmp/oc-link"
 (cd "$tmp/oc-link"; check_opencode; check_opencode_fallback)
 printf '%s\n' 'PASS: OpenCode titles a session in the child directory and opens it, or warns and keeps its launch'
+
+# An OpenCode lane saves its role and a color in session metadata: distinct for the first seven lane names of a
+# coordinator and stable for a name while reserved. Ordinary launches keep the plain payload and config.
+oc_session_payload() {
+  jq -cser 'map(if .argv[0] == "api" then .argv[-1] |= fromjson else . end)
+    | map(select(.argv[0] == "api")) | last | .argv[-1]' "$TEST_CALLS"
+}
+oc_colors_state="$tmp/oc-colors-state"
+oc_colors="$tmp/oc-colors"
+: >"$oc_colors"
+for i in 1 2 3 4 5 6 7; do
+  XDG_STATE_HOME="$oc_colors_state" run_spawn "${lane[@]}" opencode "oc-color-$i" "$prompt"
+  color=$(oc_session_payload | jq -er '
+    . as $data
+    | $data.metadata.herdrSpawn
+    | select(.role == "unit")
+    | .color as $color
+    | select(["blue", "green", "cyan", "purple", "pink", "yellow", "red"] | index($color) != null)
+    | $color')
+  printf '%s\n' "$color" >>"$oc_colors"
+done
+[[ $(LC_ALL=C sort -u "$oc_colors" | wc -l) -eq 7 ]]
+first_color=$(sed -n '1p' "$oc_colors")
+XDG_STATE_HOME="$oc_colors_state" run_spawn "${lane[@]}" opencode oc-color-1 "$prompt"
+[[ $(oc_session_payload | jq -er '.metadata.herdrSpawn.color') == "$first_color" ]]
+for mode in driver orchestrator; do
+  XDG_STATE_HOME="$tmp/oc-role-$mode" run_spawn --tab "$tmp/work tree" --lane "$mode" --goal "$goal" opencode "oc-role-$mode" "$prompt"
+  oc_session_payload | jq -e --arg role "$mode" '
+    . as $data
+    | $data.metadata == {herdrSpawn: {role: $role, color: $data.metadata.herdrSpawn.color}}
+      and (["blue", "green", "cyan", "purple", "pink", "yellow", "red"]
+        | index($data.metadata.herdrSpawn.color) != null)' >/dev/null
+done
+printf '%s\n' 'PASS: OpenCode lanes carry their role and distinct per-coordinator colors, stable by name while reserved'
 
 # A host without `timeout`: nothing but these tools, and perl once it is linked.
 mkdir "$tmp/tools"
@@ -1180,3 +1221,15 @@ for _ in $(seq 50); do
 done
 [[ ! -e $XDG_STATE_HOME/herdr-spawn/watch-p-parent.lock ]]
 printf '%s\n' 'PASS: a lane in a Herdr pane requests the coordinator identity too'
+
+# An OpenCode coordinator's first lane also leaves its orange name and color request for the optional TUI plugin.
+oc_coord=ses_Coord123ABC
+oc_coord_state="$tmp/oc-coord-state"
+unset CLAUDE_CODE_SESSION_ID LANE_MODE LANE_COORDINATOR OPENCODE_SESSION_ID
+OPENCODE_SESSION_ID=$oc_coord XDG_STATE_HOME="$oc_coord_state" run_spawn "${lane[@]}" claude oc-coord-first "$prompt"
+oc_request="$oc_coord_state/herdr-spawn/identity/$oc_coord.json"
+jq -es --arg id "$oc_coord" '. == [{sessionId: $id, name: "coord-main-repo.x", color: "orange", done: false}]' \
+  "$oc_request" >/dev/null
+[[ -n $(find "$oc_request" -prune -perm 0600) ]]
+grep -Fxq 'lane_role=coordinator' "$TEST_COORD_LABEL"
+printf '%s\n' 'PASS: a first lane requests an OpenCode coordinator identity inside Herdr'

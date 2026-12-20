@@ -10,6 +10,7 @@ const laneSh = fileURLToPath(new URL('../skills/herdr-spawn/scripts/lane.sh', im
 const contextHook = fileURLToPath(new URL('../hooks/coordinator-context.sh', import.meta.url));
 const id = '11111111-2222-4333-8444-abcdefabcdef';
 const otherId = '99999999-8888-4777-8666-555555555555';
+const opencodeId = 'ses_Coord123ABC';
 
 const fakeCli = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -52,10 +53,12 @@ async function setup(t) {
     HERDR_PANE_ID: '',
     HC_TERMINAL_ID: '',
     CLAUDE_CODE_SESSION_ID: '',
+    OPENCODE_SESSION_ID: '',
   };
   delete baseEnv.GIT_DIR;
   delete baseEnv.GIT_WORK_TREE;
   delete baseEnv.GIT_COMMON_DIR;
+  delete baseEnv.LANE_MODE;
 
   const run = (script, args = [], extraEnv = {}, { cwd = work, stdin } = {}) => new Promise(resolve => {
     const child = execFile('bash', [script, ...args], { cwd, env: { ...baseEnv, ...extraEnv }, timeout: 10_000 },
@@ -124,7 +127,75 @@ test('lane.sh coordinator in herdr TUI sets lane_role token under herdr-spawn-ro
   assert.equal(req.color, 'orange');
 });
 
-test('lane.sh coordinator works for non-Claude harnesses (labels Herdr, prints rules, no identity file)', async t => {
+test('lane.sh coordinator writes an orange identity request for a valid OpenCode session in the Herdr app', async t => {
+  const f = await setup(t);
+  const res = await f.run(laneSh, ['coordinator', '--quiet'], {
+    HC_TERMINAL_ID: 't16g',
+    OPENCODE_SESSION_ID: opencodeId,
+  });
+  assert.equal(res.code, 0, res.stderr);
+  const path = join(f.state, 'herdr-spawn', 'identity', `${opencodeId}.json`);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
+    sessionId: opencodeId, name: 'coord-my-repo', color: 'orange', done: false,
+  });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.deepEqual(await f.calls(), [
+    { base: 'hc', args: ['label', 't16g', 'lane_role=coordinator'] },
+  ]);
+});
+
+test('lane.sh coordinator writes an orange identity request for a valid OpenCode session in a Herdr pane', async t => {
+  const f = await setup(t);
+  const res = await f.run(laneSh, ['coordinator', '--quiet'], {
+    HERDR_ENV: '1',
+    HERDR_PANE_ID: 'w1:p0',
+    OPENCODE_SESSION_ID: opencodeId,
+  });
+  assert.equal(res.code, 0, res.stderr);
+  const path = join(f.state, 'herdr-spawn', 'identity', `${opencodeId}.json`);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
+    sessionId: opencodeId, name: 'coord-my-repo', color: 'orange', done: false,
+  });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.deepEqual(await f.calls(), [{
+    base: 'herdr',
+    args: ['pane', 'report-metadata', 'w1:p0', '--source', 'herdr-spawn-role', '--token', 'lane_role=coordinator'],
+  }]);
+});
+
+test('lane.sh coordinator ignores invalid OpenCode IDs, Claude callers and lanes', async t => {
+  const f = await setup(t);
+  const request = join(f.state, 'herdr-spawn', 'identity', `${opencodeId}.json`);
+  for (const value of ['', 'abc123', 'ses_', 'ses_bad-id', 'ses_bad.id', 'ses_a/b', '../ses_escape']) {
+    const res = await f.run(laneSh, ['coordinator', '--quiet'], {
+      HC_TERMINAL_ID: 't16g',
+      OPENCODE_SESSION_ID: value,
+    });
+    assert.equal(res.code, 0, res.stderr);
+  }
+  await assert.rejects(stat(join(f.state, 'herdr-spawn', 'identity')), { code: 'ENOENT' });
+  await assert.rejects(stat(join(f.state, 'herdr-spawn', 'ses_escape.json')), { code: 'ENOENT' });
+
+  const claude = await f.run(laneSh, ['coordinator', '--quiet'], {
+    HC_TERMINAL_ID: 't16g',
+    CLAUDE_CODE_SESSION_ID: id,
+    OPENCODE_SESSION_ID: opencodeId,
+  });
+  assert.equal(claude.code, 0, claude.stderr);
+  assert.ok(await stat(join(f.state, 'herdr-spawn', 'identity', `${id}.json`)));
+  await assert.rejects(stat(request), { code: 'ENOENT' });
+
+  const lane = await f.run(laneSh, ['coordinator', '--quiet'], {
+    HC_TERMINAL_ID: 't16g',
+    LANE_MODE: 'unit',
+    OPENCODE_SESSION_ID: opencodeId,
+  });
+  assert.equal(lane.code, 0, lane.stderr);
+  assert.ok(await stat(join(f.state, 'herdr-spawn', 'identity', `${id}.json`)));
+  await assert.rejects(stat(request), { code: 'ENOENT' });
+});
+
+test('lane.sh coordinator works for a harness without a session ID (labels Herdr, prints rules, no identity file)', async t => {
   const f = await setup(t);
   const res = await f.run(laneSh, ['coordinator'], { HC_TERMINAL_ID: 't9' });
   assert.equal(res.code, 0, res.stderr);

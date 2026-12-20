@@ -550,8 +550,11 @@ if [ "$cmd" = coordinator ]; then
     repo=${repo%/.git}
     repo=$(printf '%s' "${repo##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
     repo=${repo#"${repo%%[!.-]*}"}
-    color=$(coord_transcript_color "$1")
-    coord_known_color "$color" || color=$coord_fixed_color
+    color=$coord_fixed_color
+    if [[ $1 != ses_* ]]; then
+      color=$(coord_transcript_color "$1")
+      coord_known_color "$color" || color=$coord_fixed_color
+    fi
     (
       umask 077
       mkdir -p "${2%/*}" || exit
@@ -563,7 +566,12 @@ if [ "$cmd" = coordinator ]; then
     )
   }
 
-  if [ -n "$cid" ]; then
+  valid_opencode_id() { local LC_ALL=C; [[ $1 =~ ^ses_[A-Za-z0-9]+$ ]]; }
+  if [ -z "$cid" ] && [ -z "${LANE_MODE:-}" ] && valid_opencode_id "${OPENCODE_SESSION_ID:-}"; then
+    file=$statedir/identity/$OPENCODE_SESSION_ID.json
+    [ -e "$file" ] || coord_write_identity "$OPENCODE_SESSION_ID" "$file" 2>/dev/null || true
+    [ -s "$file" ] || echo "lane.sh: could not request OpenCode coordinator identity" >&2
+  elif [ -n "$cid" ]; then
     file=$statedir/identity/$cid.json
     [ -e "$file" ] || coord_write_identity "$cid" "$file" 2>/dev/null || true
     request=$(jq -ser --arg id "$cid" '
