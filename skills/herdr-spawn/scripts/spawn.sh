@@ -508,8 +508,7 @@ requested_color() {
     2>/dev/null || true
 }
 
-# A lane makes its caller a coordinator: mark its Herdr terminal or pane and, for Claude Code, leave one identity
-# request per session for the plugin's mod (hooks/coordinator-identity.mjs).
+# Mark the caller in Herdr and request its session identity in Claude Code or OpenCode.
 request_identity() {
   "$scriptdir/lane.sh" coordinator --quiet
 }
@@ -571,6 +570,30 @@ name_codex() {
     'could not name the Codex session; starting without a name' '"ready $herdr_spawn_app"'
 }
 
+# Reserve each color once per coordinator, even when two lanes start together.
+opencode_lane_color() (
+  umask 077
+  local LC_ALL=C owner=${CLAUDE_CODE_SESSION_ID:-${OPENCODE_SESSION_ID:-}} dir color slot tmp
+  local palette=(blue green cyan purple pink yellow red)
+  [ -n "$owner" ] || owner=$goal_surface-${HERDR_PANE_ID:-${HC_TERMINAL_ID:-}}
+  [[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9_:.+-]*$ ]] || return 1
+  dir=$statedir/colors/$owner
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.claim.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n' "$name" >"$tmp" || return 1
+  for color in "${palette[@]}"; do
+    slot=$dir/$color
+    if ln "$tmp" "$slot" 2>/dev/null || { [ -f "$slot" ] && [ "$(<"$slot")" = "$name" ]; }; then
+      printf '%s' "$color"
+      return
+    fi
+  done
+  local sum
+  sum=$(cksum <<<"$name") || return 1
+  printf '%s' "${palette[${sum%% *} % ${#palette[@]}]}"
+)
+
 # Built-in OpenCode: create a titled session through the API, then open the TUI on it. The session names the child's
 # directory, or the background service would give it its own. The API call runs the executable, not the shell's
 # `opencode`: flags a wrapper adds for the TUI are rejected before `api`.
@@ -586,8 +609,13 @@ name_opencode() {
   filter='select(length == 1) | .[0].data | select(.title == $title and .location.directory == $directory)'
   # shellcheck disable=SC2016
   filter+=' | .id | strings | select(test("\\Ases_[A-Za-z0-9]+\\z"))'
+  local metadata='' color
+  if [ -n "$lane" ]; then
+    color=$(opencode_lane_color) || color=blue
+    metadata=", metadata: {herdrSpawn: {role: \"$lane\", color: \"$color\"}}"
+  fi
   condition="herdr_spawn_dir=\$(pwd -P) && $naming_limit opencode api$standalone session.create"
-  condition+=" --data \"\$(jq -cn $match '{\$title, location: {\$directory}}')\""
+  condition+=" --data \"\$(jq -cn $match '{\$title, location: {\$directory}$metadata}')\""
   condition+=" </dev/null >\"\$herdr_spawn_o\" 2>/dev/null"
   condition+=" && herdr_spawn_id=\$(jq -esr $match $(shell_quote "$filter") <\"\$herdr_spawn_o\" 2>/dev/null)"
   # shellcheck disable=SC2016 # The child shell holds the session ID.
@@ -637,6 +665,8 @@ prepare_launch() {
       launch='( set +x; if OPENCODE_CONFIG_CONTENT=$('"$oc_inline"'); then export OPENCODE_CONFIG_CONTENT; '"$launch"'; else printf "%s\n" "spawn.sh: invalid child OPENCODE_CONFIG_CONTENT; OpenCode not started" >&2; exit 1; fi )'
     fi
   fi
+  # A child that declares itself coordinator must never request its parent's OpenCode identity.
+  if [ -n "${OPENCODE_SESSION_ID:-}" ]; then launch="unset OPENCODE_SESSION_ID; $launch"; fi
   # A Claude child must not stop on the folder-trust dialog; every launch path starts in ${workdir:-$PWD}.
   if [ "$agent" = claude ]; then
     "$scriptdir/claude-trust.sh" "${workdir:-$PWD}" || :
