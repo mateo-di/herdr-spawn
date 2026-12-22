@@ -63,7 +63,7 @@ if (args[0] === 'ls' && args[1] === '--json') {
   }
   const terminals = [...names].filter(name => name !== 'coord' && name !== 'badcoord').map(name => {
     const labels = labelsOf(name);
-    return { address: name, name, parent: labels.lane_of || 'coord', state: 'live', labels };
+    return { address: name, name, parent: labels.lane_of || 'coord', state: 'live' };
   });
   console.log(JSON.stringify({ terminals }));
   process.exit(0);

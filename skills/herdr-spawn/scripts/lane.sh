@@ -779,7 +779,7 @@ if [ "$app" = 1 ]; then
     # which waits for coalesce seconds and sends everything that arrived as one message.
     sibling_count=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null |
       jq -r --arg c "$LANE_COORDINATOR" '[.terminals[]? | select(type == "object" and .parent == $c
-        and ((.state // "live") != "finished") and (.labels.lane_of // empty) == $c)] | length' 2>/dev/null) || sibling_count=0
+        and ((.state // "live") != "finished"))] | length' 2>/dev/null) || sibling_count=0
     if [[ $sibling_count =~ ^[0-9]+$ ]] && [ "$sibling_count" -ge 2 ]; then
       sendrc=9
     else
