@@ -12,7 +12,8 @@
 #             seconds: it went quiet without reporting. The grace absorbs a stop hook, goal judge or plugin that
 #             re-prompts the lane at the end of a turn; once per idle stretch, and a lane first seen idle counts.
 #             An orchestrator lane waiting on its own working lanes is not treated as stopped; an escalated
-#             own lane waits on the orchestrator, so an idle orchestrator holding one is stopped.
+#             own lane, or one blocked on a dialog, waits on the orchestrator, so an idle orchestrator holding one is
+#             stopped whatever its other lanes do, and the notice names the blocked ones.
 #   stalled   a lane has been working for ${HERDR_SPAWN_STALL_MINUTES:-30} minutes without finishing a turn (herdr's
 #             completion_seq counter not rising); once per stretch. An orchestrator is
 #             stalled like any lane, whatever its own lanes do.
@@ -68,8 +69,9 @@ log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 # Adds the bookkeeping to a current snapshot. since/notified: the stall stretch (a lane whose state is working
 # and whose agent is working with an unchanged completion_seq; since is null outside one, notified once it has
 # lasted the stall threshold). idle_since/stopped: the idle stretch (state working, agent idle or done; stopped
-# once it has lasted the grace). A lane whose snapshot `waiting` is set (an orchestrator with a working own lane)
-# gets no idle stretch; its stall stretch does not depend on that. Args: previous snapshot, current snapshot, now.
+# once it has lasted the grace). A lane whose snapshot `waiting` is set (an orchestrator with a working own lane
+# and none blocked or escalated) gets no idle stretch; its stall stretch does not depend on that. Args: previous
+# snapshot, current snapshot, now.
 track() {
   jq -c --argjson prev "$1" --argjson now "$3" --argjson stall "$stall" --argjson grace "$grace" '
     ($prev | map({key: .pane_id, value: .}) | from_entries) as $p
@@ -109,7 +111,7 @@ events() {
          (if .agent_status == "blocked" and $p[.pane_id].agent_status != "blocked" then
             row("blocked"; "[lane \(.name)] blocked on an approval or question \(where). Inspect: herdr agent read \(.name) --source recent-unwrapped --lines 60; ask the user before answering it.")
           elif .stopped and ($p[.pane_id].stopped | not) then
-            row("stopped"; "[lane \(.name)] stopped without reporting done or escalating \(where). Check it: \(read); nudge it with: \($lanesh) reply \(.name) \"<what to do next>\"")
+            row("stopped"; "[lane \(.name)] stopped without reporting done or escalating \(where)\(if (.blocked_children // []) == [] then "" else "; has blocked child lane(s): \(.blocked_children | join(", "))" end). Check it: \(read); nudge it with: \($lanesh) reply \(.name) \"<what to do next>\"")
           elif .notified and ($p[.pane_id].notified | not) then
             row("stalled"; "[lane \(.name)] working for \(($stall / 60) | floor) min without finishing a turn \(where). Check it: \(read)")
           else empty end)),
@@ -377,10 +379,16 @@ while :; do
   fi
   failures=0
   if raw=$(herdr agent list 2>/dev/null) && cur=$(jq -c --arg c "$coord" '
-      ([.result.agents[] | select(.tokens.lane_state == "working") | .tokens.lane_of // empty] | unique) as $busy
-      | [.result.agents[] | select(.tokens.lane_of == $c)
+      # Any pane picks its own name, so an odd one is not repeated to the coordinator (as in lanes-of.sh).
+      def shown: if type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}\\z") then . else "a lane" end;
+      .result.agents as $all
+      | ([$all[] | select(.tokens.lane_state == "working" and .agent_status != "blocked") | .tokens.lane_of // empty] | unique) as $busy
+      | ([$all[] | select(.tokens.lane_state == "escalated" or .agent_status == "blocked") | .tokens.lane_of // empty] | unique) as $urgent
+      | [$all[] | select(.tokens.lane_of == $c)
        | {name, pane_id, agent, agent_status, completion_seq, mode: .tokens.lane_mode, state: .tokens.lane_state, note: .tokens.lane_note, report: .tokens.lane_report,
-          waiting: (.tokens.lane_mode == "orchestrator" and (.pane_id | IN($busy[])))}]' <<<"$raw") &&
+          waiting: (.tokens.lane_mode == "orchestrator" and (.pane_id | IN($busy[])) and (.pane_id | IN($urgent[]) | not)),
+          blocked_children: (if .tokens.lane_mode == "orchestrator" then .pane_id as $id
+            | [$all[] | select(.tokens.lane_of == $id and .agent_status == "blocked") | .name | shown] else [] end)}]' <<<"$raw") &&
      [ -n "$cur" ] && cur=$(track "$prev" "$cur" "$(date +%s)"); then
     # A lane missing from the snapshot whose pane still lists an agent only lost its name and tokens (a Herdr
     # restart resumes the agent); a pane left open by an agent that quit lists none, so that lane exited.
