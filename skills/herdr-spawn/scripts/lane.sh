@@ -29,21 +29,21 @@ usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<on
 cmd=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 coord_rules() {
-  local skill=$here/../SKILL.md rules
-  [ -r "$skill" ] || return 1
+  local skill=$here/../SKILL.md lanes=$here/../lanes.md rules
+  [ -r "$skill" ] && [ -r "$lanes" ] || return 1
   rules=$(awk '
     /^## Several children$/ { sec = "several"; next }
-    /^### Coordinating lanes$/ { sec = "coord"; next }
-    /^##/ { sec = ""; next }
+    /^## Coordinating lanes$/ { sec = "coord"; next }
+    /^#/ { sec = ""; next }
     sec == "several" && (/^- Children stay quiet/ || /^- While a lane is working/) { print }
     sec == "coord" && /^- / { print }
-  ' "$skill")
+  ' "$skill" "$lanes")
   [ -n "$rules" ] || return 1
-  printf 'You are a herdr-spawn coordinator (scripts: %s/spawn.sh, %s/lane.sh). Follow these rules:\n%s\n' \
-    "$here" "$here" "$rules"
+  printf 'You are a herdr-spawn coordinator (scripts: %s/spawn.sh, %s/lane.sh). Read %s/lanes.md in full before spawning a lane or acting on a lane notice. Follow these rules:\n%s\n' \
+    "$here" "$here" "$(dirname -- "$here")" "$rules"
 }
 if [ "$cmd" = coordinator ] && [ "${2:-}" = --rules ] && [ $# -eq 2 ]; then
-  coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+  coord_rules || die "could not read coordinator rules from SKILL.md and lanes.md in $here/.."
   exit 0
 fi
 command -v jq >/dev/null || die "jq is required"
@@ -733,7 +733,7 @@ if [ "$cmd" = coordinator ]; then
   fi
 
   if [ "$cmode" != --quiet ]; then
-    coord_rules || die "could not read coordinator rules from $here/../SKILL.md"
+    coord_rules || die "could not read coordinator rules from SKILL.md and lanes.md in $here/.."
   fi
   exit 0
 fi

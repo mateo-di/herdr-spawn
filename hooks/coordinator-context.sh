@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SessionStart hook (compact|resume): re-injects the short coordinator rules derived from SKILL.md when the
+# SessionStart hook (compact|resume): re-injects the short coordinator rules derived from SKILL.md and lanes.md when the
 # starting session was declared a coordinator, and on resume re-applies the lane_role=coordinator Herdr marker
 # so a session resumed in a new terminal or after a Herdr restart stays identifiable.
 # An orchestrator lane coordinates too, but spawn.sh writes it no identity file so that it keeps its lane name and
