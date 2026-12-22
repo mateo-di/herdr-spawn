@@ -120,7 +120,7 @@ test('lane.sh coordinator in Herdr app labels terminal, writes identity, prints 
   assert.match(res.stdout, /never with a question dialog/);
   assert.match(res.stdout, /lane\.sh board/);
   assert.match(res.stdout, /Answer escalations yourself/);
-  // Non-bullet prose paragraphs from SKILL.md must not leak into the short rules.
+  // Non-bullet prose paragraphs from SKILL.md and lanes.md must not leak into the short rules.
   assert.doesNotMatch(res.stdout, /create_goal/);
   assert.doesNotMatch(res.stdout, /lane-stop-check\.sh/);
 });
@@ -262,6 +262,12 @@ test('lane.sh coordinator --rules prints rules without touching Herdr or state f
   assert.match(res.stdout, /lane\.sh board/);
   assertTableRules(res.stdout);
   await assert.rejects(stat(join(f.state, 'herdr-spawn')), { code: 'ENOENT' });
+});
+
+test('SKILL.md stays under the 20,000-character reload limit and links to lanes.md', async () => {
+  const skill = await readFile(fileURLToPath(new URL('../skills/herdr-spawn/SKILL.md', import.meta.url)), 'utf8');
+  assert.ok(skill.length < 20_000, `SKILL.md is ${skill.length} characters; Claude Code cuts a reloaded skill at 20,000 characters`);
+  assert.match(skill, /\(lanes\.md\)/, 'SKILL.md should link to lanes.md for the lane details');
 });
 
 test('lane.sh coordinator outside Herdr warns for Claude and fails without Claude or Herdr', async t => {
