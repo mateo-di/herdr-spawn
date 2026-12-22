@@ -7,9 +7,10 @@
 # deliverer detached; it polls until the coordinator is neither, drops stale notices, then sends the
 # rest as one message joined with " | ", with the first notice's lane as sender. Exits when the
 # queue drains or the coordinator is gone.
-# In --peer mode, drains undelivered dep-changed board events targeting <target-terminal> once
-# the target is idle or done, coalescing with " | ", dropping superseded events, and escalating
-# once to <coordinator-terminal> on expiry or target exit.
+# In --peer mode, drains undelivered dep-changed, fact-query and fact-reply board events targeting
+# <target-terminal> once the target is idle or done, coalescing with " | ", dropping superseded events,
+# escalating once to <coordinator-terminal> on expiry or target exit, and watching delivered fact-queries
+# until a matching fact-reply arrives or their TTL expires (single timeout escalation).
 set -euo pipefail
 
 command -v jq >/dev/null || { echo "lanes-deliver.sh: jq is required" >&2; exit 1; }
@@ -52,7 +53,7 @@ if [ "${1:-}" = "--peer" ]; then
     is_private_dir "$board" || return 1
     is_private_dir "$board/events" || return 1
     local sub
-    for sub in state state/delivered state/superseded state/expired; do
+    for sub in state state/delivered state/superseded state/expired state/timed-out; do
       # shellcheck disable=SC2174
       [ -L "$board/$sub" ] || mkdir -p -m 700 "$board/$sub" 2>/dev/null || return 1
       is_private_dir "$board/$sub" || return 1
@@ -113,7 +114,7 @@ if [ "${1:-}" = "--peer" ]; then
       and (.from_addr | type) == "string" and (.from_addr | no_ctl)
       and (.to == null or ((.to | type) == "string" and (.to | no_ctl)))
       and (.to_addr == null or ((.to_addr | type) == "string" and (.to_addr | no_ctl)))
-      and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
+      and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free", "fact-query", "fact-reply"))
       and (.ref | type) == "string" and (.ref | no_ctl)
       and (.summary | type) == "string" and (.summary | no_ctl)
       and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
@@ -132,22 +133,53 @@ if [ "${1:-}" = "--peer" ]; then
   }
 
   pending_for_target() {
-    local events delivered superseded expired
+    local events delivered superseded expired timedout
     events=$(read_events_json "$board/events")
     delivered=$(list_ids_json "$board/state/delivered")
     superseded=$(list_ids_json "$board/state/superseded")
     expired=$(list_ids_json "$board/state/expired")
+    timedout=$(list_ids_json "$board/state/timed-out")
     jq -c \
       --arg target "$target" \
       --argjson delivered "$delivered" \
       --argjson superseded "$superseded" \
       --argjson expired "$expired" \
+      --argjson timedout "$timedout" \
       '
       def has_id($arr; $id): ($arr | index($id)) != null;
       [ .[]
-        | select(.type == "dep-changed" and .to_addr == $target)
-        | select((has_id($delivered; .id) | not) and (has_id($superseded; .id) | not) and (has_id($expired; .id) | not))
+        | select((.type | IN("dep-changed", "fact-query", "fact-reply")) and .to_addr == $target)
+        | select((has_id($delivered; .id) | not) and (has_id($superseded; .id) | not) and (has_id($expired; .id) | not) and (has_id($timedout; .id) | not))
       ] | sort_by([.ts, .id])
+      ' <<<"$events"
+  }
+
+  # Delivered fact-query events targeting $target that are still unanswered by any fact-reply.
+  open_queries_for_target() {
+    local events delivered superseded expired timedout
+    events=$(read_events_json "$board/events")
+    delivered=$(list_ids_json "$board/state/delivered")
+    superseded=$(list_ids_json "$board/state/superseded")
+    expired=$(list_ids_json "$board/state/expired")
+    timedout=$(list_ids_json "$board/state/timed-out")
+    jq -c \
+      --arg target "$target" \
+      --argjson delivered "$delivered" \
+      --argjson superseded "$superseded" \
+      --argjson expired "$expired" \
+      --argjson timedout "$timedout" \
+      '
+      def has_id($arr; $id): ($arr | index($id)) != null;
+      . as $all
+      | [ $all[]
+          | select(.type == "fact-query" and .to_addr == $target and (.to | type) == "string" and .to != "")
+          | select(has_id($delivered; .id) and (has_id($superseded; .id) | not) and (has_id($expired; .id) | not) and (has_id($timedout; .id) | not))
+          | . as $q
+          | select(([ $all[] | select(.type == "fact-reply"
+                and ((.from == $q.to) or (.from_addr == $q.to_addr))
+                and ((.to == $q.from) or (.to_addr == $q.from_addr))
+                and .ref == $q.ref) ] | length) == 0)
+        ] | sort_by([.ts, .id])
       ' <<<"$events"
   }
 
@@ -157,32 +189,51 @@ if [ "${1:-}" = "--peer" ]; then
     [[ $val =~ $re ]]
   }
 
-  escalate_peer_expired() {
-    local ev_id=$1 ev_from=$2 ev_from_addr=$3 ev_to=$4 ev_ref=$5 ev_file=$6
-    local emsg sendrc=0 emsg_q fa_q detach=nohup
+  escalate_to_coord() {
+    local ev_id=$1 ev_from_addr=$2 emsg=$3 label=$4
+    local fa_q emsg_q sendrc=0 detach=nohup
     is_valid_id "$ev_id" || return 0
-    (umask 077; : >"$board/state/expired/$ev_id" && chmod 600 -- "$board/state/expired/$ev_id")
-    emsg=$(jq -nr --arg from "$ev_from" --arg to "$ev_to" --arg ref "$ev_ref" --arg file "$ev_file" '
-      def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
-      "[lane \($from | clean)] peer dep-changed to \($to | clean) expired undelivered (ref: \($ref | clean)). Read: \($file | clean)"
-    ')
     fa_q=$(printf '%s' "$ev_from_addr" | tr -d '\t\n\r')
+    emsg_q=$(printf '%s' "$emsg" | tr '\t\n\r' '   ')
     HC_TERMINAL_ID="$fa_q" hc send "$coord" -- "$emsg" >/dev/null 2>&1 || sendrc=$?
     if [ "$sendrc" -eq 0 ]; then
-      log "escalated expired peer event $ev_id to $coord"
+      log "escalated $label peer event $ev_id to $coord"
     elif [ "$sendrc" -eq 9 ]; then
       if (umask 077; mkdir -p "$state") 2>/dev/null; then
-        emsg_q=$(printf '%s' "$emsg" | tr '\t\n\r' '   ')
-        (umask 077; printf 'peer-expired\t%s\t%s\t%s\n' "$fa_q" "$ev_id" "$emsg_q" >>"$state/app-queue-$coord_key.txt")
+        (umask 077; printf '%s\t%s\t%s\t%s\n' "$label" "$fa_q" "$ev_id" "$emsg_q" >>"$state/app-queue-$coord_key.txt")
         if command -v setsid >/dev/null 2>&1; then detach=setsid; fi
         "$detach" "$here/lanes-deliver.sh" "$coord" >>"$state/deliver-$coord_key.log" 2>&1 </dev/null &
-        log "queued expired peer escalation $ev_id for busy coordinator $coord"
+        log "queued $label peer escalation $ev_id for busy coordinator $coord"
       else
-        log "could not queue expired peer escalation $ev_id for busy coordinator $coord"
+        log "could not queue $label peer escalation $ev_id for busy coordinator $coord"
       fi
     else
-      log "failed to escalate expired peer event $ev_id to $coord ($sendrc)"
+      log "failed to escalate $label peer event $ev_id to $coord ($sendrc)"
     fi
+  }
+
+  escalate_peer_expired() {
+    local ev_id=$1 ev_from=$2 ev_from_addr=$3 ev_to=$4 ev_ref=$5 ev_file=$6 ev_type=${7:-dep-changed}
+    local emsg
+    is_valid_id "$ev_id" || return 0
+    (umask 077; : >"$board/state/expired/$ev_id" && chmod 600 -- "$board/state/expired/$ev_id")
+    emsg=$(jq -nr --arg from "$ev_from" --arg type "$ev_type" --arg to "$ev_to" --arg ref "$ev_ref" --arg file "$ev_file" '
+      def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+      "[lane \($from | clean)] peer \($type | clean) to \($to | clean) expired undelivered (ref: \($ref | clean)). Read: \($file | clean)"
+    ')
+    escalate_to_coord "$ev_id" "$ev_from_addr" "$emsg" "peer-expired"
+  }
+
+  escalate_peer_timed_out() {
+    local ev_id=$1 ev_from=$2 ev_from_addr=$3 ev_to=$4 ev_ref=$5 ev_file=$6
+    local emsg
+    is_valid_id "$ev_id" || return 0
+    (umask 077; : >"$board/state/timed-out/$ev_id" && chmod 600 -- "$board/state/timed-out/$ev_id")
+    emsg=$(jq -nr --arg from "$ev_from" --arg to "$ev_to" --arg ref "$ev_ref" --arg file "$ev_file" '
+      def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+      "[lane \($from | clean)] peer fact-query to \($to | clean) timed out unanswered (ref: \($ref | clean)). Read: \($file | clean)"
+    ')
+    escalate_to_coord "$ev_id" "$ev_from_addr" "$emsg" "peer-timeout"
   }
 
   failures=0 sendfails=0
@@ -200,28 +251,31 @@ if [ "${1:-}" = "--peer" ]; then
       pending=$(pending_for_target)
     fi
 
-    # Expire events past TTL and escalate once per expired event to coordinator.
+    # Expire undelivered events past TTL and escalate once per expired event to coordinator.
     now=$(date +%s)
     exp_rows=$(jq -r --argjson now "$now" '
       def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
       .[]
       | select(.expires_at != null and $now >= .expires_at)
-      | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+      | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean), (.type | clean)]
       | join("\u001f")
     ' <<<"$pending")
     if [ -n "$exp_rows" ]; then
-      while IFS=$'\x1f' read -r eid efrom efa eto eref efile; do
+      while IFS=$'\x1f' read -r eid efrom efa eto eref efile etype; do
         [ -n "$eid" ] || continue
-        escalate_peer_expired "$eid" "$efrom" "$efa" "$eto" "$eref" "$efile"
+        escalate_peer_expired "$eid" "$efrom" "$efa" "$eto" "$eref" "$efile" "$etype"
       done <<<"$exp_rows"
       pending=$(pending_for_target)
     fi
 
-    if [ "$(jq 'length' <<<"$pending")" -eq 0 ]; then
+    open_queries=$(open_queries_for_target)
+
+    if [ "$(jq 'length' <<<"$pending")" -eq 0 ] && [ "$(jq 'length' <<<"$open_queries")" -eq 0 ]; then
       trap - EXIT
       rm -rf "$lock"
       pending=$(pending_for_target)
-      if [ "$(jq 'length' <<<"$pending")" -gt 0 ] && mkdir "$lock" 2>/dev/null; then
+      open_queries=$(open_queries_for_target)
+      if { [ "$(jq 'length' <<<"$pending")" -gt 0 ] || [ "$(jq 'length' <<<"$open_queries")" -gt 0 ]; } && mkdir "$lock" 2>/dev/null; then
         echo $$ >"$lock/pid"
         trap 'rm -rf "$lock"' EXIT
         continue
@@ -262,14 +316,47 @@ if [ "${1:-}" = "--peer" ]; then
       gone_rows=$(jq -r '
         def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
         .[]
-        | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+        | [(.id | clean), (.from | clean), (.from_addr | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean), (.type | clean)]
         | join("\u001f")
       ' <<<"$pending")
-      while IFS=$'\x1f' read -r eid efrom efa eto eref efile; do
+      while IFS=$'\x1f' read -r eid efrom efa eto eref efile etype; do
         [ -n "$eid" ] || continue
-        escalate_peer_expired "$eid" "$efrom" "$efa" "$eto" "$eref" "$efile"
+        escalate_peer_expired "$eid" "$efrom" "$efa" "$eto" "$eref" "$efile" "$etype"
       done <<<"$gone_rows"
+      gone_timed=$(jq -r '
+        def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+        .[]
+        | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+        | join("\u001f")
+      ' <<<"$open_queries")
+      while IFS=$'\x1f' read -r tid tfrom tfa tto tref tfile; do
+        [ -n "$tid" ] || continue
+        escalate_peer_timed_out "$tid" "$tfrom" "$tfa" "$tto" "$tref" "$tfile"
+      done <<<"$gone_timed"
       exit 0
+    fi
+
+    # Delivered fact-queries past their TTL with no matching reply time out and escalate once.
+    timed_rows=$(jq -r --argjson now "$now" '
+      def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
+      .[]
+      | select(.expires_at != null and $now >= .expires_at)
+      | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
+      | join("\u001f")
+    ' <<<"$open_queries")
+    if [ -n "$timed_rows" ]; then
+      while IFS=$'\x1f' read -r tid tfrom tfa tto tref tfile; do
+        [ -n "$tid" ] || continue
+        escalate_peer_timed_out "$tid" "$tfrom" "$tfa" "$tto" "$tref" "$tfile"
+      done <<<"$timed_rows"
+      open_queries=$(open_queries_for_target)
+    fi
+
+    if [ "$(jq 'length' <<<"$pending")" -eq 0 ]; then
+      # Still awaiting a fact-reply for a delivered fact-query; poll until reply or timeout.
+      [ "$(jq 'length' <<<"$open_queries")" -gt 0 ] || continue
+      sleep "$interval" & wait $!
+      continue
     fi
 
     status_state=$(printf '%s' "$info" | jq -r '.status.state // empty' 2>/dev/null || true)
@@ -324,6 +411,10 @@ logfile=$state/deliver-$key.log
 umask 077
 mkdir -p "$state"
 
+coalesce=${HERDR_SPAWN_DONE_COALESCE_SEC:-3}
+if [[ $coalesce =~ ^[0-9]{1,4}$ ]]; then coalesce=$((10#$coalesce)); else coalesce=0; fi
+first_seen=''
+
 # A live pid in the lock means another deliverer owns this coordinator.
 if ! mkdir "$lock" 2>/dev/null; then
   sleep 1
@@ -353,6 +444,7 @@ while :; do
   # appended and started a deliverer while this one was exiting.
   # The EXIT trap is dropped first so it cannot remove a lock a newer deliverer has taken.
   if [ ! -s "$queue" ]; then
+    first_seen=''
     trap - EXIT
     rm -rf "$lock"
     { [ -s "$queue" ] && mkdir "$lock" 2>/dev/null; } || exit 0
@@ -402,12 +494,35 @@ while :; do
       ;;
   esac
 
+  if [ "$coalesce" -gt 0 ]; then
+    # A queue of only done notices debounces: wait until no new one arrived for coalesce seconds, but no
+    # longer than twice coalesce from the first, so a steady stream cannot starve delivery. Any escalation,
+    # milestone or peer-expired notice drains the whole queue immediately.
+    non_done=0
+    while IFS=$'\t' read -r kind _ || [ -n "$kind" ]; do
+      [ -n "$kind" ] || continue
+      if [ "$kind" != "done" ]; then non_done=1; break; fi
+    done <"$queue"
+    if [ "$non_done" -eq 0 ]; then
+      now=$(date +%s)
+      mtime=$(stat -c %Y "$queue" 2>/dev/null || stat -f %m "$queue" 2>/dev/null || echo 0)
+      case $mtime in ''|*[!0-9]*) mtime=0 ;; esac
+      [ -n "$first_seen" ] || first_seen=$now
+      if [ "$mtime" -gt 0 ] && [ $((now - mtime)) -lt "$coalesce" ] &&
+        [ $((now - first_seen)) -lt $((coalesce * 2)) ]; then
+        sleep 1 & wait $!
+        continue
+      fi
+    fi
+  fi
+
   # Take the queue atomically; appends that arrive afterwards land in a fresh queue file.
   sending="$queue.sending.$$"
   if ! mv "$queue" "$sending" 2>/dev/null; then
     sleep "$interval" & wait $!
     continue
   fi
+  first_seen=''
 
   lines=()
   while IFS= read -r l || [ -n "$l" ]; do

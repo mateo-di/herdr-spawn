@@ -29,6 +29,9 @@ function assertTableRules(rules) {
   assert.match(rules, /end every reply to the user with one line of live counts, e\.g\. `Lanes: /);
   assert.match(rules, /coordinate only through `lane\.sh`/);
   assert.match(rules, /Never add a `SendMessage` reporting instruction to a lane brief/);
+  assert.match(rules, /fact-query`\/`fact-reply/);
+  assert.match(rules, /Keep `--goal` to checks the lane runs itself/);
+  assert.match(rules, /never coordinator-level multi-lane integration/);
   // Every coordinator session pays for these rules, again after each compaction.
   assert.ok(Buffer.byteLength(rules) < 6000, `rules are ${Buffer.byteLength(rules)} bytes`);
   const [, ...bullets] = rules.trimEnd().split('\n');
