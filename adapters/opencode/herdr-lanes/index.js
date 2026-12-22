@@ -59,15 +59,19 @@ function herdrLocation() {
   return null;
 }
 
+async function hcLabels(terminal) {
+  const env = { ...process.env };
+  delete env.HC_TERMINAL_ID;
+  const data = await runJson("hc", ["get", terminal, "--json"], { env });
+  return data?.labels ?? null;
+}
+
 async function herdrAgentTokens(location) {
   if (location.mode === "tui") {
     const data = await runJson("herdr", ["agent", "get", location.pane]);
     return data?.result?.agent?.tokens ?? null;
   }
-  const env = { ...process.env };
-  delete env.HC_TERMINAL_ID;
-  const data = await runJson("hc", ["get", location.pane, "--json"], { env });
-  return data?.labels ?? null;
+  return hcLabels(location.pane);
 }
 
 async function herdrCoordinatorMarker(location) {
@@ -75,10 +79,7 @@ async function herdrCoordinatorMarker(location) {
     const data = await runJson("herdr", ["pane", "get", location.pane]);
     return data?.result?.pane?.tokens?.lane_role === "coordinator";
   }
-  const env = { ...process.env };
-  delete env.HC_TERMINAL_ID;
-  const data = await runJson("hc", ["get", location.pane, "--json"], { env });
-  return data?.labels?.lane_role === "coordinator";
+  return (await hcLabels(location.pane))?.lane_role === "coordinator";
 }
 
 async function hasOrchestratorGoal() {
