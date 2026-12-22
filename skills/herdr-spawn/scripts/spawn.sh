@@ -185,7 +185,7 @@ if [ -r "$installed" ]; then
       else first($all[] | select((.installPath | sub("/[^/]*$"; "")) == $parent) | "\(.version) \(.installPath)")
       end' "$installed" 2>/dev/null) || recorded=
   if [ -n "$recorded" ]; then
-    own=$(jq -r '.version // "unknown"' "$plugin_root/.claude-plugin/plugin.json" 2>/dev/null) || own=unknown
+    own=${plugin_root##*/}
     echo "spawn.sh: warning: running herdr-spawn $own ($plugin_root), but ${recorded%% *} is installed (${recorded#* });" \
       "this session loaded a skill copy other than the installed one, so ask the user to start a new session to use ${recorded%% *}" >&2
   fi
