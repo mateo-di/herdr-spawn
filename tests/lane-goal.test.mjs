@@ -71,6 +71,7 @@ switch (basename(process.argv[1])) {
         const row = create(flag('--name'));
         row.name = row.label;
         row.parent = flag('--parent');
+        row.noNotify = args.slice(0, args.indexOf('--')).includes('--no-notify');
         row.line = args.at(-1);
         markReady(row.line);
         row.labels = Object.fromEntries(values('--label').map(kv));
@@ -197,6 +198,7 @@ for (const surface of ['herdr', 'hc']) {
     assert.deepEqual(await rows(), {});
     const { stdout } = await spawnLane('opencode', 'managed');
     const id = stdout.split(' ')[0];
+    if (surface === 'hc') assert.equal((await rows())[id].noNotify, true);
     const original = await goal('managed');
     assert.deepEqual(await goal(id), original);
     if (surface === 'herdr') {
@@ -354,6 +356,7 @@ for (const surface of ['herdr', 'hc']) {
     const fourth = idOf((await start([...subOpts, '--task', 'exceptional'], 'omp', 'sub-fourth')).stdout);
     assert.equal(new Set([rootId, first, second, third, fourth]).size, 5);
     const placements = await rows();
+    if (surface === 'hc') assert.equal(placements[rootId].noNotify, false);
     for (const [target, taskClass, model] of [
       [first, 'mechanical', 'compact-claude'],
       [second, 'fact-check', 'vendor/custom:v2'],
@@ -372,6 +375,7 @@ for (const surface of ['herdr', 'hc']) {
       assert.ok(row.line.includes(`--model ${model}`), row.line);
       if (surface === 'hc') {
         assert.equal(row.parent, 'parent');
+        assert.equal(row.noNotify, false);
         assert.equal(row.labels.lane_of, 'parent');
         assert.equal(row.labels['herdr.tab'], placements[rootId].labels['herdr.tab']);
         assert.equal(row.labels['herdr.space'], placements[rootId].labels['herdr.space']);
@@ -433,6 +437,7 @@ for (const surface of ['herdr', 'hc']) {
     };
     await writeFile(join(root, 'opencode'), '#!/bin/sh\nprintf "%s\\n" "$OPENCODE_CONFIG_CONTENT" >"$CAPTURE"\n', { mode: 0o700 });
     const oc = idOf((await start([...subOpts, '--task', 'fact-check'], 'opencode', 'sub-oc', childEnv)).stdout);
+    if (surface === 'hc') assert.equal((await rows())[oc].noNotify, true);
     const ocLine = (await rows())[oc].line;
     assert.doesNotMatch(ocLine, /private \$HOME/);
     assert.doesNotMatch(ocLine, /--model /);

@@ -272,6 +272,10 @@ spawn() {
     --lane unit --goal 'Check placement' claude test-lane "$tmp/prompt"
 }
 
+hc_has_no_notify() {
+  sed '/^--$/q' "$TEST_ARGS" | grep -Fx -- '--no-notify' >/dev/null
+}
+
 assert_spawn() {
   local out
   : >"$TEST_LABEL"
@@ -279,7 +283,7 @@ assert_spawn() {
   [[ $out == 't-child test-lane test-agent idle' ]]
   grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
   grep -Fxq 't-parent' "$TEST_ARGS"
-  if grep -Fxq -- '--no-notify' "$TEST_ARGS"; then exit 1; fi
+  if hc_has_no_notify; then exit 1; fi
   grep -Fxq 'lane_of=t-parent' "$TEST_ARGS"
   grep -Fxq 'lane_mode=unit' "$TEST_ARGS"
   grep -Fxq 'lane_state=working' "$TEST_ARGS"
@@ -292,7 +296,7 @@ out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" claude ordinary "$tmp/pro
 [[ $out == 't-child ordinary test-agent idle' ]]
 grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
 grep -Fxq 'herdr.tab=tb-parent' "$TEST_ARGS"
-grep -Fxq -- '--no-notify' "$TEST_ARGS"
+hc_has_no_notify
 if grep -Fq -- --model "$TEST_ARGS"; then exit 1; fi
 printf '%s\n' 'PASS: ordinary same-tab launches get both labels and --no-notify without the UI or a model override'
 
@@ -372,12 +376,13 @@ printf '%s\n' 'PASS: --space without --tab or with --subtask-of is rejected'
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" claude space-default "$tmp/prompt")
 [[ $out == 't-child space-default test-agent idle' ]]
 grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
+hc_has_no_notify
 printf '%s\n' 'PASS: a plain --tab launch keeps the caller space without --space'
 
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --task complex opencode routed "$tmp/prompt")
 [[ $out == 't-child routed test-agent idle' ]]
 grep -Fxq 'herdr.tab=tb-parent' "$TEST_ARGS"
-grep -Fxq -- '--no-notify' "$TEST_ARGS"
+hc_has_no_notify
 jq -es '.[-1].argv == ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", "Test brief"]' \
   "$TEST_CALLS" >/dev/null
 routed_config=$(find "$XDG_STATE_HOME/herdr-spawn" -path '*/oc.*/opencode.json')
@@ -385,11 +390,18 @@ jq -e '. == {model: "openai/gpt-6.2-sol"}' "$routed_config" >/dev/null
 printf '%s\n' 'PASS: an ordinary routed OpenCode launch uses a private server, --no-notify, and no lane plugin'
 
 : >"$TEST_ARGS"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" opencode oc-tab "$tmp/prompt")
+[[ $out == 't-child oc-tab test-agent idle' ]]
+grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
+hc_has_no_notify
+printf '%s\n' 'PASS: an ordinary --tab OpenCode launch passes --no-notify'
+
+: >"$TEST_ARGS"
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane unit --goal 'Verify OpenCode lane' opencode oc-lane "$tmp/prompt")
 [[ $out == 't-child oc-lane test-agent idle' ]]
 grep -Fxq -- '--parent' "$TEST_ARGS"
 grep -Fxq 't-parent' "$TEST_ARGS"
-grep -Fxq -- '--no-notify' "$TEST_ARGS"
+hc_has_no_notify
 grep -Fxq 'lane_of=t-parent' "$TEST_ARGS"
 printf '%s\n' 'PASS: an OpenCode lane keeps parent placement and lane labels while passing --no-notify'
 
@@ -421,6 +433,7 @@ printf '%s\n' 'PASS: a name a live terminal holds is refused before starting any
 : >"$TEST_LABEL"
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane orchestrator --goal 'Orchestrate lanes' claude orch-lane "$tmp/prompt")
 [[ $out == 't-child orch-lane test-agent idle' ]]
+if hc_has_no_notify; then exit 1; fi
 grep -Fxq 'lane_mode=orchestrator' "$TEST_ARGS"
 grep -Fq -- '--model opus' "$TEST_ARGS"
 printf '%s\n' 'PASS: --lane orchestrator is accepted and defaults to complex model'
@@ -711,13 +724,15 @@ printf '%s\n' \
   'claude-agents claude agents {prompt}' \
   'claude-mcp claude  mcp list' \
   'codex codex --custom {prompt}' \
-  'opencode opencode --prompt {prompt}' >"$tmp/agents.conf"
+  'opencode opencode --prompt {prompt}' \
+  'lane:oc-custom export OPENCODE_CONFIG={occonfig}; opencode --standalone --prompt {prompt}' >"$tmp/agents.conf"
 export HERDR_SPAWN_CONFIG="$tmp/agents.conf"
 run_spawn claude-opus cc-custom "$prompt"
 check_claude_color cc-custom red
 # shellcheck disable=SC2016 # jq variables.
 calls '.[1].argv[2:] == ["-n", "cc-custom", "--model", "opus", $brief]'
 run_spawn "${lane[@]}" claude-opus cc-custom-lane "$prompt"
+if hc_has_no_notify; then exit 1; fi
 check_claude_color cc-custom-lane red
 calls --arg file "$(goal_dir)/brief.md" '.[1].argv[2:5] == ["-n", "lane-cc-custom-lane", "--model"] and (.[1].argv | length) == 7'
 run_spawn claude-back cc-back "$prompt"
@@ -756,6 +771,12 @@ calls 'map([.app, .argv]) == [["codex", ["--custom", $brief]]]'
 run_spawn opencode oc-custom "$prompt"
 # shellcheck disable=SC2016 # jq variables.
 calls 'map(.argv) == [["--auto", "--prompt", $brief]]'
+: >"$TEST_ARGS"
+run_spawn "${lane[@]}" oc-custom oc-custom-lane "$prompt"
+grep -Fxq -- '--parent' "$TEST_ARGS"
+grep -Fxq 't-parent' "$TEST_ARGS"
+hc_has_no_notify
+grep -Fxq 'lane_of=t-parent' "$TEST_ARGS"
 export HERDR_SPAWN_CONFIG="$tmp/no-config"
 unset BASH_ENV
 printf '%s\n' 'PASS: a custom claude template gets a color unless it runs a subcommand or picks its session; others are unchanged'
