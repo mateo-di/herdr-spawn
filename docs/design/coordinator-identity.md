@@ -33,9 +33,10 @@ Today a session becomes a coordinator only when `spawn.sh --lane` writes `$XDG_S
 | Harness | Declaration | Herdr marker | Name & color | Rules & compaction |
 |---|---|---|---|---|
 | **Claude Code** | `/coordinator` mod command (2.1.326+ with mods) or `lane.sh coordinator` | `hc label` / `herdr pane report-metadata` | Mod runs `/rename coord-<repo>` + `/color orange` right away; stderr fallback otherwise | Command `context` / stdout + `SessionStart` (`compact\|resume`) hook |
-| **OpenCode** | `lane.sh coordinator` | Same (works as-is) | No prompt-bar color; title rename possible via OpenCode session API/plugin (not implemented) | Stdout on declaration; re-injection would need a plugin compaction hook |
+| **OpenCode** | `lane.sh coordinator` | Same (works as-is) | No prompt-bar color; `adapters/opencode/herdr-identity` / `herdr-lanes` TUI plugin prefixes the title once with `coord-<repo> · ` and shows an orange `◈ coord-<repo>` badge | `adapters/opencode/herdr-lanes` `session.compacted` + `context` hook re-injects rules (coordinators and orchestrators) and a `question` dialog guard blocks asks while lanes are active or for orchestrator lanes |
 | **Codex** | `lane.sh coordinator` (needs sandbox access to `hc`/`herdr` and state dir) | Same (works as-is) | No color; running thread cannot self-rename from shell (`/rename` is manual) | Stdout on declaration; user-configured `~/.codex/hooks.json` `SessionStart` possible if keyed by pane |
 | **oh-my-pi** | `lane.sh coordinator` | Same (works as-is) | No color; extension (`pi.setSessionName`) could rename on a command/event (not implemented) | Stdout on declaration; extension hook on compaction possible |
+| **Antigravity (`agy`)** | `lane.sh coordinator` | `hc label` / `herdr pane report-metadata` (`lane_role=coordinator`) | No prompt-bar color (not implemented) | `adapters/agy` plugin: `SessionStart`/`PreInvocation` with compaction detection re-injects rules; `PreToolUse:ask_question` dialog guard; `Stop` hook |
 
 ## Tradeoffs & reversibility
 
