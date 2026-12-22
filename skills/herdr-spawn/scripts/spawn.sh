@@ -60,7 +60,9 @@ templates() {
     'lane:claude builtin claude {modelarg} -n {name} --append-system-prompt-file {promptfile} {slashgoal}' \
     'lane:codex builtin {builtin-codex-lane}' \
     'lane:opencode builtin export OPENCODE_CONFIG={occonfig}; opencode --standalone --prompt {prompt}' \
-    'lane:omp builtin HERDR_SPAWN_SESSION_NAME={name} omp {modelarg} --no-title -e {adapters}/omp/herdr-spawn.ts --goal {goal} --append-system-prompt {promptfile} -e {adapters}/omp/herdr-lanes.ts'
+    'lane:omp builtin HERDR_SPAWN_SESSION_NAME={name} omp {modelarg} --no-title -e {adapters}/omp/herdr-spawn.ts --goal {goal} --append-system-prompt {promptfile} -e {adapters}/omp/herdr-lanes.ts' \
+    'agy builtin agy --no-server {modelarg} -i {prompt}' \
+    'lane:agy builtin agy --no-server {modelarg} -i {prompt}'
 }
 
 lookup() { templates | awk -v a="$1" '!d && $1 == a { sub(/^[^ ]+ /, ""); print; d = 1 }'; }
@@ -246,6 +248,7 @@ route_model() {
   case $agent in
     claude) defaults=(haiku sonnet opus fable) ;;
     codex|opencode|omp) defaults=(gpt-6-luna gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra) ;;
+    agy) defaults=(gemini-4-hydrogen-medium gemini-4-hydrogen-high gemini-4-neon-high gemini-4-neon-xhigh) ;;
     *)
       [ -z "$explicit_task" ] || die "no model mapping for $agent/$tier; add model:$agent:$tier to $conf or use --model default"
       echo "spawn.sh: no model mapping for $agent/$tier; add model:$agent:$tier to $conf to enable routing" >&2
@@ -293,7 +296,7 @@ opencode_config() {
   if [ -n "$lane" ] || [ "$origin" = custom ]; then plugin=$opencode_plugin; fi
   jq -n --arg p "$plugin" --arg model "$model" '
     (if $p == "" then {} else {plugins: [$p]} end)
-    + (if $model == "" then {} else {$model} end)' >"$config" || return 1
+    + (if $model == "" then {} else {$model, agent: {build: {$model}}} end)' >"$config" || return 1
   shell_quote "$config"
 }
 
@@ -303,6 +306,8 @@ oc_inline_filter='(env.OPENCODE_CONFIG_CONTENT // "" | if . == "" then {} else f
 oc_inline_filter+=' | if type != "object" then error("expected one JSON object") else . end'
 # shellcheck disable=SC2016
 oc_inline_filter+=' | .model = $model'
+# shellcheck disable=SC2016
+oc_inline_filter+=' | .agent = ((.agent | if type == "object" then . else {} end) | .build = ((.build | if type == "object" then . else {} end) | .model = $model))'
 # shellcheck disable=SC2016
 oc_inline_filter+=' | if $plugin != "" and (.plugins | type) == "array" and all(.plugins[]; . != $plugin and (type != "array" or .[0] != $plugin)) then .plugins += [$plugin] else . end'
 oc_inline=''
@@ -389,7 +394,7 @@ resolve_parent_lane() {
 
 create_goal_manifest() {
   case "$origin:$agent" in
-    builtin:opencode) goal_mode=managed ;;
+    builtin:opencode|builtin:agy) goal_mode=managed ;;
     builtin:codex|builtin:claude|builtin:omp) goal_mode=native ;;
     *) goal_mode=custom ;;
   esac

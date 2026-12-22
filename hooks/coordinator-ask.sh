@@ -8,6 +8,8 @@
 # agent may still run in its pane. Outside Herdr, or without the CLIs, the question goes through.
 # Any pane can set labels and tokens, so a lane must also carry a lane_mode spawn.sh could have written; that
 # stops stray matches, not a pane that forges all three, which costs only a plain-text question.
+# An orchestrator lane never talks to the human directly, so its question is denied even with no lanes running:
+# its instructions say to escalate to its coordinator with lane.sh escalate, and it leaves no asked-<pane> marker.
 # After a deny the coordinator ends its turn to wait on the human, so this leaves asked-<pane> for
 # lane-stop-check.sh, which then lets that one stop through even while a lane waits on an answer.
 set -uo pipefail
@@ -20,6 +22,11 @@ elif [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
   command -v hc >/dev/null || exit 0
   mode=app pane=$HC_TERMINAL_ID
 else
+  exit 0
+fi
+if [ "${LANE_MODE:-}" = orchestrator ]; then
+  jq -cn '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+    permissionDecisionReason: "You are an orchestrator lane. Never ask the human directly; escalate open questions to your coordinator with lane.sh escalate."}}'
   exit 0
 fi
 lanes=$("$(dirname -- "$0")/../skills/herdr-spawn/scripts/lanes-of.sh" "$mode" "$pane" | jq -r '
