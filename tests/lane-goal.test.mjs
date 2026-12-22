@@ -452,7 +452,9 @@ for (const surface of ['herdr', 'hc']) {
     const ocManifest = await goal(oc);
     assert.equal(ocManifest.model, captured.model);
     const ocConfig = JSON.parse(await readFile(join(state, 'herdr-spawn', 'goals', ocManifest.goal_id, 'opencode.json'), 'utf8'));
-    assert.deepEqual(ocConfig, { model: captured.model, plugins: [captured.plugins.at(-1)] });
+    assert.deepEqual(ocConfig, {
+      model: captured.model, agent: { build: { model: captured.model } }, plugins: [captured.plugins.at(-1)],
+    });
     await rm(childEnv.CAPTURE);
     const invalidChild = run('bash', ['-c', ocLine], {
       cwd: workdir, env: { ...childEnv, OPENCODE_CONFIG_CONTENT: '[' }, timeout: 2000,

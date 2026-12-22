@@ -290,6 +290,7 @@ for (const shell of shells) {
     assert.deepEqual(JSON.parse(recorded.inlineConfig), {
       permissions: { shell: 'deny' },
       model: ocConfig.model,
+      agent: { build: { model: ocConfig.model } },
     });
     const promptIdx = recorded.argv.indexOf('--prompt');
     assert.ok(recorded.argv[promptIdx + 1].includes(singleLineGoal));
