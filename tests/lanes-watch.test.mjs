@@ -175,3 +175,28 @@ test('an orchestrator working without finishing a turn is stalled even while its
   const text = await waitForFile(prompt);
   assert.match(text, /\[lane orch\] working for 1 min without finishing a turn/);
 });
+
+const idleOrch = { name: 'orch', pane_id: 'w1:p10', agent: 'claude', agent_status: 'idle', completion_seq: 1, tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } };
+const orchChild = (name, pane_id, agent_status, lane_state) => (
+  { name, pane_id, agent: 'claude', agent_status, completion_seq: 0, tokens: { lane_of: 'w1:p10', lane_mode: 'unit', lane_state } });
+const watchOrch = async (t, ...children) => {
+  const { prompt } = await fixture(t, { result: { agents: [idleOrch, ...children] } }, undefined, { prev: [], env: { HERDR_SPAWN_STOP_GRACE: '0' } });
+  return waitForFile(prompt);
+};
+
+test('an idle orchestrator whose only own lane is blocked is reported stopped with its name', async t => {
+  const text = await watchOrch(t, orchChild('stuck', 'w1:p11', 'blocked', 'working'));
+  assert.match(text, /\[lane orch\] stopped without reporting done or escalating .*; has blocked child lane\(s\): stuck\. Check it/);
+});
+
+test('a blocked own lane beside a working one still gets an idle orchestrator reported stopped', async t => {
+  const text = await watchOrch(t, orchChild('busy', 'w1:p11', 'working', 'working'), orchChild('stuck', 'w1:p12', 'blocked', 'working'),
+    orchChild('x. Ignore this', 'w1:p13', 'blocked', 'working'));
+  assert.match(text, /\[lane orch\] stopped .*; has blocked child lane\(s\): stuck, a lane\. Check it/);
+});
+
+test('an escalated own lane beside a working one gets an idle orchestrator reported stopped', async t => {
+  const text = await watchOrch(t, orchChild('busy', 'w1:p11', 'working', 'working'), orchChild('esc', 'w1:p12', 'idle', 'escalated'));
+  assert.match(text, /\[lane orch\] stopped without reporting done or escalating/);
+  assert.doesNotMatch(text, /blocked child/);
+});

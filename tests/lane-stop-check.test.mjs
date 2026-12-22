@@ -40,7 +40,7 @@ if (a === 'ls') {
   if ((db.arrayGet || []).includes(b)) { process.stdout.write('[]'); process.exit(0); }
   const t = (db.terminals || []).find(t => t.address === b);
   if (!t) process.exit(1);
-  out({ name: t.name, labels: t.labels || {}, state: t.state });
+  out({ name: t.name, labels: t.labels || {}, state: t.state, status: t.status });
 } else {
   process.exit(1);
 }
@@ -300,4 +300,47 @@ test('lane-stop-check does not let an orchestrator stop for an own lane whose te
   ] });
   const { stdout } = await f.runCheck(orchAppEnv);
   assert.match(stdout, /^You are a lane and have not reported yet\./);
+});
+
+const blockedReason = /^Child lane\(s\) blocked on an approval or question: stuck\. Never answer a lane's dialog yourself; escalate it to your coordinator with: .*lane\.sh escalate /;
+const childTokens = (lane_of, lane_state = 'working') => ({ lane_of, lane_mode: 'unit', lane_state, lane_report: 'c1' });
+
+test('lane-stop-check holds an orchestrator TUI lane with a blocked own lane, alone or beside a working one', async t => {
+  const f = await fixture(t);
+  const stuck = { name: 'stuck', pane_id: 'p-stuck', agent_status: 'blocked', tokens: childTokens('pane-1') };
+  const busy = { name: 'busy', pane_id: 'p-busy', agent_status: 'working', tokens: childTokens('pane-1') };
+  for (const agents of [[stuck], [busy, stuck]]) {
+    await f.setDb({ pane: orchTokens, agents });
+    assert.match((await f.runCheck()).stdout, blockedReason);
+  }
+  await f.setDb({ pane: orchTokens, agents: [busy] });
+  assert.equal((await f.runCheck()).stdout, '');
+});
+
+test('lane-stop-check holds an orchestrator app lane with a blocked own lane, alone or beside a working one', async t => {
+  const f = await fixture(t);
+  const orch = { address: 'orch', name: 'orch', parent: 'coord', labels: orchTokens };
+  const stuck = { address: 'c1', name: 'stuck', parent: 'orch', state: 'live', status: { state: 'blocked' }, labels: childTokens('orch') };
+  const busy = { address: 'c2', name: 'busy', parent: 'orch', state: 'live', status: { state: 'working' }, labels: childTokens('orch') };
+  for (const children of [[stuck], [busy, stuck]]) {
+    await f.setDb({ pane: {}, agents: [], terminals: [orch, ...children] });
+    assert.match((await f.runCheck(orchAppEnv)).stdout, blockedReason);
+  }
+});
+
+test('lane-stop-check lets an orchestrator stop after three blocks for the same blocked lane', async t => {
+  const f = await fixture(t);
+  const stuck = { name: 'stuck', pane_id: 'p-stuck', agent_status: 'blocked', tokens: childTokens('pane-1') };
+  await f.setDb({ pane: orchTokens, agents: [stuck] });
+  for (let i = 0; i < 3; i++) assert.match((await f.runCheck()).stdout, blockedReason);
+  assert.equal((await f.runCheck()).stdout, '');
+});
+
+test('lane-stop-check puts an escalated own lane before a blocked one', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: orchTokens, agents: [
+    { name: 'stuck', pane_id: 'p-stuck', agent_status: 'blocked', tokens: childTokens('pane-1') },
+    { name: 'esc', pane_id: 'p-esc', agent_status: 'idle', tokens: childTokens('pane-1', 'escalated') },
+  ] });
+  assert.match((await f.runCheck()).stdout, /^Lanes waiting on your answer: esc\./);
 });
