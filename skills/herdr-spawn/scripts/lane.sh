@@ -739,6 +739,14 @@ if [ "$cmd" = coordinator ]; then
 fi
 
 if [ "$app" = 1 ]; then
+  # A core restart or a resume starts the agent without the lane's LANE_* exports; the terminal's labels survive it.
+  if [ -z "${LANE_COORDINATOR:-}" ] || [ -z "${LANE_MODE:-}" ]; then
+    info=$(self=$HC_TERMINAL_ID; unset HC_TERMINAL_ID; hc get "$self" --json 2>/dev/null) || info='{}'
+    read -r of mode < <(jq -r '.labels | "\(.lane_of // "-") \(.lane_mode // "-")"' <<<"$info") || of=-
+    if [[ $of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]] && { [ "$mode" = unit ] || [ "$mode" = driver ] || [ "$mode" = orchestrator ]; }; then
+      LANE_COORDINATOR=$of LANE_MODE=$mode
+    fi
+  fi
   : "${LANE_COORDINATOR:?lane.sh $cmd runs inside a lane: LANE_COORDINATOR is not set (spawn with --lane)}"
   : "${LANE_MODE:?lane.sh $cmd runs inside a lane: LANE_MODE is not set (spawn with --lane)}"
   if [ "$cmd" = working ]; then
