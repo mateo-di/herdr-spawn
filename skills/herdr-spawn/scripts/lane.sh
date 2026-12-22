@@ -768,10 +768,23 @@ if [ "$app" = 1 ]; then
   coord_info=$(unset HC_TERMINAL_ID; hc get "$LANE_COORDINATOR" --json 2>/dev/null) || coord_info=''
   coord_state=$(jq -r '.state // empty' <<<"$coord_info" 2>/dev/null) || coord_state=''
   coord_status=$(jq -r '.status.state // empty' <<<"$coord_info" 2>/dev/null) || coord_status=''
+  coalesce=${HERDR_SPAWN_DONE_COALESCE_SEC:-3}
+  [[ $coalesce =~ ^[0-9]{1,4}$ ]] || coalesce=0
   sendrc=0
   if [ "$coord_state" = live ] && { [ "$coord_status" = working ] || [ "$coord_status" = blocked ] ||
     [ -s "$statedir/app-queue-$key.txt" ]; }; then
     sendrc=9
+  elif [ "$cmd" = "done" ] && [ "$coord_state" = live ] && [ "$coalesce" -gt 0 ]; then
+    # Debounce done notices when several child lanes run in parallel: queue the notice for lanes-deliver.sh,
+    # which waits for coalesce seconds and sends everything that arrived as one message.
+    sibling_count=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null |
+      jq -r --arg c "$LANE_COORDINATOR" '[.terminals[]? | select(type == "object" and .parent == $c
+        and ((.state // "live") != "finished") and (.labels.lane_of // empty) == $c)] | length' 2>/dev/null) || sibling_count=0
+    if [[ $sibling_count =~ ^[0-9]+$ ]] && [ "$sibling_count" -ge 2 ]; then
+      sendrc=9
+    else
+      hc send "$LANE_COORDINATOR" -- "$msg" >/dev/null || sendrc=$?
+    fi
   else
     hc send "$LANE_COORDINATOR" -- "$msg" >/dev/null || sendrc=$?
   fi

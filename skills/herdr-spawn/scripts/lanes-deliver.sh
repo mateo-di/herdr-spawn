@@ -324,6 +324,10 @@ logfile=$state/deliver-$key.log
 umask 077
 mkdir -p "$state"
 
+coalesce=${HERDR_SPAWN_DONE_COALESCE_SEC:-3}
+[[ $coalesce =~ ^[0-9]{1,4}$ ]] || coalesce=0
+first_seen=''
+
 # A live pid in the lock means another deliverer owns this coordinator.
 if ! mkdir "$lock" 2>/dev/null; then
   sleep 1
@@ -353,6 +357,7 @@ while :; do
   # appended and started a deliverer while this one was exiting.
   # The EXIT trap is dropped first so it cannot remove a lock a newer deliverer has taken.
   if [ ! -s "$queue" ]; then
+    first_seen=''
     trap - EXIT
     rm -rf "$lock"
     { [ -s "$queue" ] && mkdir "$lock" 2>/dev/null; } || exit 0
@@ -402,12 +407,35 @@ while :; do
       ;;
   esac
 
+  if [ "$coalesce" -gt 0 ]; then
+    # A queue of only done notices debounces: wait until no new one arrived for coalesce seconds, but no
+    # longer than twice coalesce from the first, so a steady stream cannot starve delivery. Any escalation,
+    # milestone or peer-expired notice drains the whole queue immediately.
+    non_done=0
+    while IFS=$'\t' read -r kind _ || [ -n "$kind" ]; do
+      [ -n "$kind" ] || continue
+      if [ "$kind" != "done" ]; then non_done=1; break; fi
+    done <"$queue"
+    if [ "$non_done" -eq 0 ]; then
+      now=$(date +%s)
+      mtime=$(stat -c %Y "$queue" 2>/dev/null || stat -f %m "$queue" 2>/dev/null || echo 0)
+      case $mtime in ''|*[!0-9]*) mtime=0 ;; esac
+      [ -n "$first_seen" ] || first_seen=$now
+      if [ "$mtime" -gt 0 ] && [ $((now - mtime)) -lt "$coalesce" ] &&
+        [ $((now - first_seen)) -lt $((coalesce * 2)) ]; then
+        sleep 1 & wait $!
+        continue
+      fi
+    fi
+  fi
+
   # Take the queue atomically; appends that arrive afterwards land in a fresh queue file.
   sending="$queue.sending.$$"
   if ! mv "$queue" "$sending" 2>/dev/null; then
     sleep "$interval" & wait $!
     continue
   fi
+  first_seen=''
 
   lines=()
   while IFS= read -r l || [ -n "$l" ]; do

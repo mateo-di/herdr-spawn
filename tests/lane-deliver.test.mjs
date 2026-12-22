@@ -54,6 +54,20 @@ if (args[0] === 'label') {
   setLabels(args[1], args.slice(2));
   process.exit(0);
 }
+if (args[0] === 'ls' && args[1] === '--json') {
+  const names = new Set();
+  for (const dir of [labelsDir, statusDir]) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir); } catch {}
+    for (const name of entries) names.add(name);
+  }
+  const terminals = [...names].filter(name => name !== 'coord' && name !== 'badcoord').map(name => {
+    const labels = labelsOf(name);
+    return { address: name, name, parent: labels.lane_of || 'coord', state: 'live', labels };
+  });
+  console.log(JSON.stringify({ terminals }));
+  process.exit(0);
+}
 if (args[0] === 'send') {
   const idx = args.indexOf('--');
   const t = args[1];
@@ -112,6 +126,7 @@ async function setup(t) {
     HERDR_SPAWN_REPORT_DIR: reportDir,
     FAKE_HC_ROOT: root,
     HERDR_SPAWN_WATCH_INTERVAL: '1',
+    HERDR_SPAWN_DONE_COALESCE_SEC: '0',
   };
   delete env.HERDR_ENV;
   return { root, hcPath, stateRoot, reportDir, reportFile, statusDir, env };
@@ -405,6 +420,11 @@ function declare(env, lane, cmd, note, reportFile) {
   return res;
 }
 
+function declareWorking(env, lane) {
+  const res = spawnSync('bash', [laneScript, 'working'], { env: { ...env, HC_TERMINAL_ID: lane }, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+}
+
 for (const [cmd, word] of [['done', 'done'], ['milestone', 'milestone'], ['escalate', 'escalation']]) {
   test(`a ${cmd} notice waits while the coordinator is working, then goes out from its lane`, async t => {
     const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
@@ -532,4 +552,107 @@ test('a notice for an idle coordinator joins the notices that already wait', asy
   const sends = readSends(root);
   assert.equal(sends.length, 1);
   assert.match(sends[0].text, /^\[lane lane-a\] done: first\. .* \| \[lane lane-b\] done: second\. /);
+});
+
+test('parallel done notices from an idle coordinator coalesce into one send', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: '2' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  declareWorking(e, 'lane-a');
+  declareWorking(e, 'lane-b');
+
+  declare(e, 'lane-a', 'done', 'first one', reportFile);
+  assert.deepEqual(readSends(root), [], 'the first done notice was not queued for debounce');
+  assert.ok(existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')), 'the done notice did not enter the queue');
+  await delay(500);
+  assert.deepEqual(readSends(root), [], 'the first done notice went out before the coalesce window');
+  declare(e, 'lane-b', 'done', 'second one', reportFile);
+
+  await drained(stateRoot);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].sender, 'lane-a');
+  const parts = sends[0].text.split(' | ');
+  assert.equal(parts.length, 2);
+  assert.match(parts[0], /^\[lane lane-a\] done: first one\. /);
+  assert.match(parts[1], /^\[lane lane-b\] done: second one\. /);
+});
+
+test('a single-lane done sends immediately even with debounce enabled', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: '3' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+
+  declare(e, 'lane-a', 'done', 'solo', reportFile);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /^\[lane lane-a\] done: solo\. /);
+  assert.ok(!existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')), 'a single-lane done was queued');
+});
+
+test('escalate bypasses done debounce with parallel lanes', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: '3' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  declareWorking(e, 'lane-a');
+  declareWorking(e, 'lane-b');
+
+  declare(e, 'lane-a', 'escalate', 'need answer', reportFile);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /^\[lane lane-a\] escalation: need answer\. /);
+  assert.ok(!existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')), 'an escalation was queued for debounce');
+});
+
+test('an escalation drains a debouncing done notice immediately', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: '10' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  declareWorking(e, 'lane-a');
+  declareWorking(e, 'lane-b');
+
+  declare(e, 'lane-a', 'done', 'finished', reportFile);
+  await delay(300);
+  assert.deepEqual(readSends(root), [], 'the done notice was sent during debounce');
+
+  const started = Date.now();
+  declare(e, 'lane-b', 'escalate', 'blocked on question', reportFile);
+  await until(() => readSends(root).length > 0, 'the escalation did not drain the queue');
+  const elapsed = Date.now() - started;
+  await drained(stateRoot);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.ok(elapsed < 5000, `the escalation waited ${elapsed}ms on the done debounce`);
+  const parts = sends[0].text.split(' | ');
+  assert.equal(parts.length, 2);
+  assert.match(parts[0], /^\[lane lane-a\] done: finished\. /);
+  assert.match(parts[1], /^\[lane lane-b\] escalation: blocked on question\. /);
+});
+
+test('coalesce 0 disables done debounce for parallel lanes', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: '0' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  declareWorking(e, 'lane-a');
+  declareWorking(e, 'lane-b');
+
+  declare(e, 'lane-a', 'done', 'immediate', reportFile);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /^\[lane lane-a\] done: immediate\. /);
+  assert.ok(!existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')), 'coalesce 0 still queued the done notice');
+});
+
+test('an invalid coalesce value falls back to no debounce', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  const e = { ...env, HERDR_SPAWN_DONE_COALESCE_SEC: 'bogus' };
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  declareWorking(e, 'lane-a');
+  declareWorking(e, 'lane-b');
+
+  declare(e, 'lane-a', 'done', 'invalid env', reportFile);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /^\[lane lane-a\] done: invalid env\. /);
+  assert.ok(!existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')), 'an invalid coalesce value queued the done notice');
 });
