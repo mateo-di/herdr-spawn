@@ -79,20 +79,31 @@ test('lane-stop-check treats a TUI pane with a lane_mode token as a lane', async
   assert.match(stdout, /^You are a lane and have not reported yet\./);
 });
 
-test('lane-stop-check treats an app terminal with lane labels as a lane when LANE_MODE is unset', async t => {
+for (const [name, env] of [['LANE_* is', {}], ['only LANE_COORDINATOR is', { LANE_MODE: 'unit' }]]) {
+  test(`lane-stop-check takes an app lane's missing role from its labels when ${name} unset`, async t => {
+    const f = await fixture(t);
+    await f.setDb({ pane: {}, agents: [], terminals: [
+      { address: 'lane', name: 'lane', parent: 'coord', labels: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_report: 'r1' } },
+    ] });
+    const resumed = { HERDR_ENV: '0', HC_TERMINAL_ID: 'lane', ...env };
+    for (let i = 0; i < 3; i++) {
+      assert.match((await f.runCheck(resumed)).stdout, /^You are a lane and have not reported yet\./);
+    }
+    // The fourth stop goes through, and the notice still finds the coordinator.
+    assert.equal((await f.runCheck(resumed)).stdout, '');
+    const sent = async () => (await f.hcCalls()).filter(call => call.startsWith('send '));
+    for (let i = 0; i < 50 && !(await sent()).length; i++) await new Promise(done => setTimeout(done, 50));
+    assert.deepEqual(await sent(), ['send coord lane']);
+  });
+}
+
+test('lane-stop-check does not take an app terminal with an invalid label pair for a lane', async t => {
   const f = await fixture(t);
-  await f.setDb({ pane: {}, agents: [], terminals: [
-    { address: 'lane', name: 'lane', parent: 'coord', labels: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_report: 'r1' } },
-  ] });
-  const resumed = { HERDR_ENV: '0', HC_TERMINAL_ID: 'lane' };
-  for (let i = 0; i < 3; i++) {
-    assert.match((await f.runCheck(resumed)).stdout, /^You are a lane and have not reported yet\./);
+  for (const labels of [{ lane_of: 'coord' }, { lane_mode: 'unit' }, { lane_of: 'coord', lane_mode: 'x' },
+    { lane_of: '-x', lane_mode: 'unit' }, { lane_of: '!!\ncoord', lane_mode: 'unit' }]) {
+    await f.setDb({ pane: {}, agents: [], terminals: [{ address: 'lane', name: 'lane', labels: { lane_state: 'working', ...labels } }] });
+    assert.equal((await f.runCheck({ HERDR_ENV: '0', HC_TERMINAL_ID: 'lane' })).stdout, '', JSON.stringify(labels));
   }
-  // The fourth stop goes through, and the notice still finds the coordinator.
-  assert.equal((await f.runCheck(resumed)).stdout, '');
-  const sent = async () => (await f.hcCalls()).filter(call => call.startsWith('send '));
-  for (let i = 0; i < 50 && !(await sent()).length; i++) await new Promise(done => setTimeout(done, 50));
-  assert.deepEqual(await sent(), ['send coord lane']);
 });
 
 test('lane-stop-check stays silent without a lane token and with no lanes waiting', async t => {

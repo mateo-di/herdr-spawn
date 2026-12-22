@@ -55,14 +55,14 @@ hold_for() { # <names> <last sentence>
 
 reason='' report=-
 lane=${LANE_MODE:-} coord=${LANE_COORDINATOR:-}
-if [ -z "$lane" ]; then
-  # A Herdr restart drops the lane's LANE_MODE export; the app's labels survive it, and in the TUI lane.sh restore
+if [ -z "$lane" ] || [ -z "$coord" ]; then
+  # A Herdr restart drops the lane's LANE_* exports; the app's labels survive it, and in the TUI lane.sh restore
   # puts the lane_mode token back. Any pane can set them, so only a lane's own pair counts: a lane_of and a
   # lane_mode that spawn.sh could have written.
-  read -r lane coord < <(if [ "$app" = 1 ]; then (unset HC_TERMINAL_ID; hc get "$pane" --json 2>/dev/null) | jq '.labels'
+  read -r label_mode label_of < <(if [ "$app" = 1 ]; then (unset HC_TERMINAL_ID; hc get "$pane" --json 2>/dev/null) | jq '.labels'
     else herdr agent get "$pane" 2>/dev/null | jq '.result.agent.tokens'; fi | jq -r '
-    select((.lane_of // "" | test("^[A-Za-z0-9][A-Za-z0-9_:.-]*$")) and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator"))
-    | "\(.lane_mode) \(.lane_of)"') || lane=''
+    select((.lane_of // "" | test("\\A[A-Za-z0-9][A-Za-z0-9_:.-]*\\z")) and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator"))
+    | "\(.lane_mode) \(.lane_of)"') && lane=${lane:-$label_mode} coord=${coord:-$label_of}
 fi
 if [ -n "$lane" ]; then
   if [ "$app" = 1 ]; then
