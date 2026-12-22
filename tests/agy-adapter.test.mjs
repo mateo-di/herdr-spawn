@@ -495,16 +495,20 @@ test('without a goal manifest the orchestrator token is not read, and invalid re
   const goalDir = join(f.stateDir, 'goals', 'g.abcdefghijkl');
   await mkdir(goalDir, { recursive: true });
   await writeFile(join(goalDir, 'goal.json'), JSON.stringify({ lane_mode: 'orchestrator' }));
-  for (const bad of [
+  const badRecords = [
     { lane_mode: 'orchestrator', lane_of: '-' },
     { lane_mode: 'orchestrator', lane_of: '' },
+    { lane_mode: 'orchestrator', lane_of: 'parent\n' },
+    { lane_mode: 'orchestrator', lane_of: 'parent\nextra' },
+    { lane_mode: 'orchestrator\n', lane_of: 'parent' },
     { lane_mode: 'unit', lane_of: 'parent' },
-  ]) {
+  ];
+  for (const [index, bad] of badRecords.entries()) {
     await f.setDb({
       agentTokens: { 'w1:p5': bad },
       paneTokens: { 'w1:p5': (bad.lane_of === 'parent' && bad.lane_mode === 'unit' ? { lane_role: 'coordinator' } : {}) },
     });
-    const out = await f.runJson(coordinatorContext, tui('w1:p5'), ids.preInvocation(0, 0, `conv-${bad.lane_mode}-${bad.lane_of || 'empty'}`));
+    const out = await f.runJson(coordinatorContext, tui('w1:p5'), ids.preInvocation(0, 0, `conv-bad-${index}`));
     if (bad.lane_mode === 'unit') {
       assertCoordinatorRules(injectedContext(out));
     } else {
@@ -553,4 +557,52 @@ test('coordinator-context rejects missing or unsafe conversationId values', asyn
   }
   assert.deepEqual(await f.calls(), []);
   await assert.rejects(access(f.stateDir), { code: 'ENOENT' });
+});
+
+test('coordinator-context only accepts canonical nonnegative safe-integer step counts', async t => {
+  const f = await fixture(t);
+  const file = f.ctxFile(conversationId);
+  await mkdir(f.stateDir, { recursive: true });
+  await f.setDb(tuiCoordinatorDb());
+  const badValues = ['08', '090', ' 8', '8 ', '', '1e3', '9007199254740992', '9999999999999999', -1, 1e25, 3.5, null];
+  for (const value of badValues) {
+    await writeFile(file, JSON.stringify({ role: 'coordinator', steps: 10 }));
+    const input = { ...ids.preInvocation(0, 10), initialNumSteps: value };
+    assert.deepEqual(await f.runJson(coordinatorContext, tui('coord'), input), {}, JSON.stringify(value));
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { role: 'coordinator', steps: 10 }, JSON.stringify(value));
+  }
+  // A canonical numeric string that is smaller than the stored count is a compaction.
+  await writeFile(file, JSON.stringify({ role: 'coordinator', steps: 10 }));
+  const compacted = await f.runJson(coordinatorContext, tui('coord'), { ...ids.preInvocation(0, 10), initialNumSteps: '3' });
+  assertCoordinatorRules(injectedContext(compacted));
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { role: 'coordinator', steps: 3 });
+});
+
+test('hooks invoked through a symlinked plugin directory resolve shared scripts physically', async t => {
+  const f = await fixture(t);
+  const plugins = join(f.root, 'a', 'b', 'c', 'plugins');
+  await mkdir(plugins, { recursive: true });
+  const linkedPlugin = join(plugins, 'herdr-spawn');
+  await symlink(pluginDir, linkedPlugin);
+  await assert.rejects(access(join(f.root, 'a', 'b', 'c', 'skills')), { code: 'ENOENT' });
+  const linkedHook = name => join(linkedPlugin, 'hooks', name);
+
+  await f.setDb({
+    paneTokens: { coord: { lane_role: 'coordinator' } },
+    agentTokens: { 'w1:p1': { lane_state: 'working', lane_report: 'r1' } },
+    agents: [{ name: 'w1', tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working' } }],
+  });
+
+  const contextOut = await f.runJson(linkedHook('coordinator-context.sh'), tui('coord'), ids.sessionStart);
+  assertCoordinatorRules(injectedContext(contextOut));
+
+  const askOut = await f.runJson(linkedHook('coordinator-ask.sh'), tui('coord'), askInput);
+  assertDeny(askOut);
+  assert.ok(askOut.reason.startsWith('Lanes still active: w1. '), askOut.reason);
+  await access(f.marker('coord'));
+
+  const stopOut = await f.runJson(linkedHook('lane-stop.sh'), { ...tui('w1:p1'), LANE_MODE: 'unit' },
+    { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' });
+  assert.equal(stopOut.decision, 'continue');
+  assert.match(stopOut.reason, /^You are a lane and have not reported yet\./);
 });

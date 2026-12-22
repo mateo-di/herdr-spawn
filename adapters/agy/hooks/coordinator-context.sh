@@ -29,15 +29,23 @@ case $event in
 esac
 
 conv=$(jq -r '.conversationId // "" | tostring' <<<"$input" 2>/dev/null) || conv=''
-if ! [[ $conv =~ ^[A-Za-z0-9._-]{1,128}$ ]] || [[ $conv == *..* ]]; then
+valid_conv() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9._-]{1,128}$ ]] && [[ $1 != *..* ]]
+}
+if ! valid_conv "$conv"; then
   printf '{}\n'
   exit 0
 fi
 
-steps=$(jq -r '(.initialNumSteps // null)
-  | if type == "number" and floor == . and . >= 0 then tostring
-    elif type == "string" and test("^[0-9]+$") then .
-    else "" end' <<<"$input" 2>/dev/null) || steps=''
+parse_steps='def nonneg_int:
+  (if type == "number" then tostring else . end)
+  | if type == "string"
+       and test("^(0|[1-9][0-9]{0,15})$")
+       and ((tonumber) < 9007199254740992)
+    then . else "" end;
+'
+steps=$(jq -r "$parse_steps"' (.initialNumSteps // null) | nonneg_int' <<<"$input" 2>/dev/null) || steps=''
 
 state=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
 
@@ -46,25 +54,18 @@ has_orchestrator_manifest() {
     -exec grep -lE '"lane_mode": *"orchestrator"' {} + 2>/dev/null)" ]
 }
 
-read_record() {
-  # Prints "<lane_mode>\x1f<lane_of>" from Herdr pane tokens or hc terminal labels.
+is_orchestrator_record() {
   local mode=$1 id=$2
+  local filter='def valid:
+    if type == "object" then
+      (.lane_mode == "orchestrator")
+      and ((.lane_of // "") | (type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_:.-]*\\z")))
+    else false end;'
   if [ "$mode" = tui ]; then
-    herdr agent get "$id" 2>/dev/null | jq -r '
-      (.result.agent.tokens // .result.pane.tokens // {})
-      | [(.lane_mode // "" | tostring), (.lane_of // "" | tostring)] | join("\u001f")' 2>/dev/null
+    herdr agent get "$id" 2>/dev/null | jq -e "$filter"' (.result.agent.tokens // .result.pane.tokens // {}) | valid' >/dev/null 2>&1
   else
-    (unset HC_TERMINAL_ID; hc get "$id" --json 2>/dev/null) | jq -r '
-      (.labels // {})
-      | [(.lane_mode // "" | tostring), (.lane_of // "" | tostring)] | join("\u001f")' 2>/dev/null
+    (unset HC_TERMINAL_ID; hc get "$id" --json 2>/dev/null) | jq -e "$filter"' (.labels // {}) | valid' >/dev/null 2>&1
   fi
-}
-
-record_is_orchestrator() {
-  local record=$1 rec_mode lane_of
-  local IFS=$'\x1f'
-  read -r rec_mode lane_of <<<"$record"
-  [ "$rec_mode" = orchestrator ] && [[ $lane_of =~ ^[A-Za-z0-9][A-Za-z0-9_:.-]*$ ]]
 }
 
 role=''
@@ -85,10 +86,10 @@ elif [ -z "${LANE_MODE:-}" ]; then
   if [ -n "$mode" ] && has_orchestrator_manifest; then
     if [ "$mode" = tui ]; then
       command -v herdr >/dev/null 2>&1 &&
-        record_is_orchestrator "$(read_record tui "$id")" && role=orchestrator
+        is_orchestrator_record tui "$id" && role=orchestrator
     else
       command -v hc >/dev/null 2>&1 &&
-        record_is_orchestrator "$(read_record app "$id")" && role=orchestrator
+        is_orchestrator_record app "$id" && role=orchestrator
     fi
   fi
 
@@ -129,10 +130,7 @@ stored_role=''
 stored_steps=''
 if [ -r "$file" ]; then
   stored_role=$(jq -r '.role // "" | tostring' "$file" 2>/dev/null) || stored_role=''
-  stored_steps=$(jq -r '(.steps // null)
-    | if type == "number" and floor == . and . >= 0 then tostring
-      elif type == "string" and test("^[0-9]+$") then .
-      else "" end' "$file" 2>/dev/null) || stored_steps=''
+  stored_steps=$(jq -r "$parse_steps"' (.steps // null) | nonneg_int' "$file" 2>/dev/null) || stored_steps=''
 fi
 
 if [ "$event" = SessionStart ]; then
@@ -157,7 +155,8 @@ if [ "$inject" = 0 ]; then
   exit 0
 fi
 
-rules=$("$(CDPATH='' cd -- "$(dirname -- "$0")/../../../skills/herdr-spawn/scripts" && pwd)/lane.sh" coordinator --rules 2>/dev/null) || rules=''
+scripts=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && cd -P -- ../../../skills/herdr-spawn/scripts && pwd) || { printf '{}\n'; exit 0; }
+rules=$("$scripts/lane.sh" coordinator --rules 2>/dev/null) || rules=''
 if [ -z "$rules" ]; then
   printf '{}\n'
   exit 0
