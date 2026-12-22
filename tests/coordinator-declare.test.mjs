@@ -22,6 +22,20 @@ if (process.env.CLI_FAIL === base || process.env.CLI_FAIL === 'all') process.exi
 process.exit(0);
 `;
 
+function assertTableRules(rules) {
+  assert.match(rules, /lane\.sh board --detail/);
+  assert.ok(rules.includes('| Status | Lane | Mode | Goal | Done so far | Next step (who) | Age |'), 'activity table');
+  assert.ok(rules.includes('| # | Lane | Decision / Ask | Impact / Risk | Recommendation |'), 'decision table');
+  assert.match(rules, /end every reply to the user with one line of live counts, e\.g\. `Lanes: /);
+  assert.match(rules, /coordinate only through `lane\.sh`/);
+  assert.match(rules, /Never add a `SendMessage` reporting instruction to a lane brief/);
+  // Every coordinator session pays for these rules, again after each compaction.
+  assert.ok(Buffer.byteLength(rules) < 6000, `rules are ${Buffer.byteLength(rules)} bytes`);
+  const [, ...bullets] = rules.trimEnd().split('\n');
+  for (const line of bullets) assert.match(line, /^- /);
+  assert.doesNotMatch(rules, /create_goal|lane-stop-check\.sh/);
+}
+
 async function setup(t) {
   const root = await mkdtemp(join(tmpdir(), 'herdr-coord-declare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -243,6 +257,7 @@ test('lane.sh coordinator --rules prints rules without touching Herdr or state f
   assert.match(res.stdout, /Children stay quiet by default/);
   assert.match(res.stdout, /never with a question dialog/);
   assert.match(res.stdout, /lane\.sh board/);
+  assertTableRules(res.stdout);
   await assert.rejects(stat(join(f.state, 'herdr-spawn')), { code: 'ENOENT' });
 });
 
@@ -275,6 +290,7 @@ test('coordinator-context.sh injects rules on compact for a declared coordinator
   assert.match(out.hookSpecificOutput.additionalContext, /never with a question dialog/);
   assert.match(out.hookSpecificOutput.additionalContext, /lane\.sh board/);
   assert.doesNotMatch(out.hookSpecificOutput.additionalContext, /create_goal/);
+  assertTableRules(out.hookSpecificOutput.additionalContext);
 });
 
 test('coordinator-context.sh injects rules and refreshes Herdr marker on resume', async t => {
