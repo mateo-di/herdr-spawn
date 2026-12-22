@@ -19,7 +19,8 @@ fully_idle=$(jq -r 'if .fullyIdle == false then "false" else "true" end' <<<"$in
 pending=''
 [ "$fully_idle" = false ] && pending=1
 
-check=$(CDPATH='' cd -- "$(dirname -- "$0")/../../../skills/herdr-spawn/scripts" && pwd)/lane-stop-check.sh
+scripts=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && cd -P -- ../../../skills/herdr-spawn/scripts && pwd) || { printf '{}\n'; exit 0; }
+check=$scripts/lane-stop-check.sh
 reason=$(LANE_PENDING=$pending "$check") || reason=''
 if [ -z "$reason" ]; then
   printf '{}\n'

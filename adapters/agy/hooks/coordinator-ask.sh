@@ -30,7 +30,8 @@ fi
 
 command -v jq >/dev/null 2>&1 || { printf '{}\n'; exit 0; }
 
-lanes_of=$(CDPATH='' cd -- "$(dirname -- "$0")/../../../skills/herdr-spawn/scripts" && pwd)/lanes-of.sh
+scripts=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && cd -P -- ../../../skills/herdr-spawn/scripts && pwd) || { printf '{}\n'; exit 0; }
+lanes_of=$scripts/lanes-of.sh
 lanes=$("$lanes_of" "$mode" "$pane" | jq -rs '
   [.[] | select((.l.lane_mode == "unit" or .l.lane_mode == "driver" or .l.lane_mode == "orchestrator")
     and (.l.lane_state == "working" or .l.lane_state == "escalated"))
