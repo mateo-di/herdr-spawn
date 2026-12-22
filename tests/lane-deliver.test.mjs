@@ -39,11 +39,12 @@ function setLabels(t, kvs) {
 const args = process.argv.slice(2);
 if (args[0] === 'get' && args[2] === '--json') {
   const t = args[1];
+  fs.appendFileSync(path.join(root, 'gets.log'), JSON.stringify({ target: t, caller: process.env.HC_TERMINAL_ID || '' }) + '\\n');
   if (t === 'badcoord') {
     process.stdout.write('not json');
     process.exit(0);
   }
-  if (t === 'faillane') {
+  if (t === 'faillane' && !fs.existsSync(path.join(root, 'faillane-ok'))) {
     process.exit(5);
   }
   console.log(JSON.stringify({ address: t, name: t, state: 'live', status: { state: statusOf(t) }, labels: labelsOf(t) }));
@@ -63,6 +64,13 @@ if (args[0] === 'send') {
   }
   if (statusOf(t) === 'refuse') {
     process.exit(1);
+  }
+  // Fails the next send with the exit code in the file, whatever the status said.
+  const failFile = path.join(root, 'fail-next-send');
+  if (fs.existsSync(failFile)) {
+    const code = Number(fs.readFileSync(failFile, 'utf8'));
+    fs.rmSync(failFile);
+    process.exit(code);
   }
   fs.appendFileSync(sendsFile, JSON.stringify({ target: t, sender: process.env.HC_TERMINAL_ID || '', text }) + '\\n');
   process.exit(0);
@@ -294,10 +302,12 @@ test('an escalation whose lane lookup fails stays queued', async t => {
   await writeFile(queuePath, `escalation\tfaillane\t${report}\t[lane faillane] escalation: help needed. Read the full question: ${report}; answer with:`);
 
   const deliverer = startDeliverer(env, 'coord');
-  await delay(2500);
+  const logPath = join(state, 'deliver-coord.log');
+  // Only after a failed lookup, and between rounds: during one the line is in the in-flight file.
+  await until(() => existsSync(logPath) && readFileSync(logPath, 'utf8').includes('hc get faillane failed (5)') &&
+    existsSync(queuePath), 'the escalation line was not kept on a retryable lane lookup failure');
   deliverer.kill();
 
-  assert.ok(existsSync(queuePath), 'the escalation line was not kept on a retryable lane lookup failure');
   assert.ok(!existsSync(join(root, 'sends.log')), 'no send happened');
 });
 
@@ -369,4 +379,157 @@ test('a queued app milestone is dropped once the lane declared again', async t =
   for (let i = 0; i < 100 && existsSync(queuePath); i++) await delay(100);
   assert.ok(!existsSync(queuePath), 'queue file not removed');
   assert.ok(!existsSync(join(root, 'sends.log')), 'a superseded milestone was sent');
+});
+
+const readSends = root => {
+  const file = join(root, 'sends.log');
+  return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+};
+
+async function until(check, message) {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return;
+    await delay(100);
+  }
+  assert.fail(message);
+}
+
+// The queue is empty and the deliverer has exited, so no later send can follow.
+const drained = stateRoot => until(() =>
+  !existsSync(join(stateRoot, 'herdr-spawn', 'app-queue-coord.txt')) &&
+  !existsSync(join(stateRoot, 'herdr-spawn', 'deliver-coord.lock')), 'the deliverer did not drain the queue and exit');
+
+function declare(env, lane, cmd, note, reportFile) {
+  const res = spawnSync('bash', [laneScript, cmd, note, reportFile], { env: { ...env, HC_TERMINAL_ID: lane }, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  return res;
+}
+
+for (const [cmd, word] of [['done', 'done'], ['milestone', 'milestone'], ['escalate', 'escalation']]) {
+  test(`a ${cmd} notice waits while the coordinator is working, then goes out from its lane`, async t => {
+    const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+    await writeFile(join(statusDir, 'coord'), 'working');
+
+    const res = declare(env, 'lane-a', cmd, 'note a', reportFile);
+    assert.match(res.stdout, /coord is busy, so the notice is queued/);
+    await delay(2500);
+    assert.deepEqual(readSends(root), [], 'a working coordinator was interrupted');
+
+    await writeFile(join(statusDir, 'coord'), 'idle');
+    await drained(stateRoot);
+    const sends = readSends(root);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].target, 'coord');
+    assert.equal(sends[0].sender, 'lane-a');
+    assert.ok(sends[0].text.startsWith(`[lane lane-a] ${word}: note a. `), sends[0].text);
+
+    const gets = readFileSync(join(root, 'gets.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(gets.filter(g => g.target === 'coord' && g.caller !== ''), [], 'a coordinator lookup named its caller');
+  });
+}
+
+for (const busy of ['working', 'blocked']) {
+  test(`notices of several lanes queued behind a ${busy} coordinator go out as one send`, async t => {
+    const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+    await writeFile(join(statusDir, 'coord'), busy);
+    declare(env, 'lane-a', 'done', 'note a', reportFile);
+    declare(env, 'lane-b', 'escalate', 'note b', reportFile);
+    declare(env, 'lane-c', 'milestone', 'note c', reportFile);
+    await writeFile(join(statusDir, 'coord'), 'idle');
+
+    await drained(stateRoot);
+    const sends = readSends(root);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].sender, 'lane-a');
+    const parts = sends[0].text.split(' | ');
+    assert.equal(parts.length, 3);
+    assert.match(parts[0], /^\[lane lane-a\] done: note a\. /);
+    assert.match(parts[1], /^\[lane lane-b\] escalation: note b\. /);
+    assert.match(parts[2], /^\[lane lane-c\] milestone: note c\. /);
+  });
+
+  test(`stale notices leave the batch queued behind a ${busy} coordinator`, async t => {
+    const { root, hcPath, stateRoot, reportFile, statusDir, env } = await setup(t);
+    await writeFile(join(statusDir, 'coord'), busy);
+    declare(env, 'lane-a', 'milestone', 'old a', reportFile);
+    declare(env, 'lane-b', 'escalate', 'answered b', reportFile);
+    declare(env, 'lane-a', 'done', 'new a', reportFile);
+    declare(env, 'lane-c', 'done', 'note c', reportFile);
+    spawnSync(hcPath, ['label', 'lane-b', 'lane_state=working'], { env });
+    await writeFile(join(statusDir, 'coord'), 'idle');
+
+    await drained(stateRoot);
+    const sends = readSends(root);
+    assert.equal(sends.length, 1);
+    const parts = sends[0].text.split(' | ');
+    assert.equal(parts.length, 2);
+    assert.match(parts[0], /^\[lane lane-a\] done: new a\. /);
+    assert.match(parts[1], /^\[lane lane-c\] done: note c\. /);
+  });
+}
+
+for (const code of [1, 9]) {
+  test(`a batch whose send exits ${code} stays queued whole and goes out on the retry`, async t => {
+    const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+    await writeFile(join(statusDir, 'coord'), 'working');
+    declare(env, 'lane-a', 'done', 'note a', reportFile);
+    declare(env, 'lane-b', 'done', 'note b', reportFile);
+    await writeFile(join(root, 'fail-next-send'), String(code));
+    await writeFile(join(statusDir, 'coord'), 'idle');
+
+    await drained(stateRoot);
+    const log = readFileSync(join(stateRoot, 'herdr-spawn', 'deliver-coord.log'), 'utf8');
+    assert.ok(log.includes(`send to coord failed (${code})`), log);
+    const sends = readSends(root);
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].text, /^\[lane lane-a\] done: note a\. .* \| \[lane lane-b\] done: note b\. /);
+  });
+}
+
+test('a failed lane lookup holds back only its own notice', async t => {
+  const { root, stateRoot, reportFile, statusDir, env } = await setup(t);
+  await writeFile(join(statusDir, 'coord'), 'working');
+  declare(env, 'faillane', 'escalate', 'note f', reportFile);
+  declare(env, 'lane-b', 'done', 'note b', reportFile);
+  await writeFile(join(statusDir, 'coord'), 'idle');
+
+  await until(() => readSends(root).length > 0, 'the valid notice did not go out');
+  await writeFile(join(root, 'faillane-ok'), '');
+  await drained(stateRoot);
+  const sends = readSends(root);
+  assert.equal(sends.length, 2);
+  assert.match(sends[0].text, /^\[lane lane-b\] done: note b\. /);
+  assert.ok(!sends[0].text.includes(' | '));
+  assert.match(sends[1].text, /^\[lane faillane\] escalation: note f\. /);
+});
+
+test('a notice queued twice by recovery is sent once', async t => {
+  const { root, stateRoot, reportDir, env } = await setup(t);
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  const report = join(reportDir, 'r.md');
+  const line = `done\tlane\t${report}\t[lane lane] done: once. Read its report: ${report}\n`;
+  await writeFile(join(state, 'app-queue-coord.txt'), line);
+  await writeFile(join(state, 'app-queue-coord.txt.sending.99999'), line);
+
+  startDeliverer(env, 'coord');
+  await until(() => readSends(root).length > 0, 'nothing was sent');
+  await drained(stateRoot);
+  assert.deepEqual(readSends(root).map(s => s.text), [`[lane lane] done: once. Read its report: ${report}`]);
+});
+
+test('a notice for an idle coordinator joins the notices that already wait', async t => {
+  const { root, stateRoot, reportDir, reportFile, statusDir, env } = await setup(t);
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  const report = join(reportDir, 'r.md');
+  await writeFile(join(state, 'app-queue-coord.txt'), `done\tlane-a\t${report}\t[lane lane-a] done: first. Read its report: ${report}\n`);
+
+  declare(env, 'lane-b', 'done', 'second', reportFile);
+  await until(() => readSends(root).length > 0, 'nothing was sent');
+  await drained(stateRoot);
+  const sends = readSends(root);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].text, /^\[lane lane-a\] done: first\. .* \| \[lane lane-b\] done: second\. /);
 });
