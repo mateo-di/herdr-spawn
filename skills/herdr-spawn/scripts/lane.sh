@@ -621,8 +621,20 @@ if [ "$app" = 1 ]; then
   else
     msg="[lane $name] escalation: $n. Read the full question: $report; answer with: $here/lane.sh reply $name \"<answer>\""
   fi
+  # A notice sent to a coordinator in mid-turn interrupts it, and one with a dialog open refuses it: queue it then.
+  # Queue it also behind notices that already wait, so they keep their order and go out together. The lookup runs
+  # without HC_TERMINAL_ID so it never marks news as seen.
+  key=${LANE_COORDINATOR//[!A-Za-z0-9_-]/_}
+  coord_info=$(unset HC_TERMINAL_ID; hc get "$LANE_COORDINATOR" --json 2>/dev/null) || coord_info=''
+  coord_state=$(jq -r '.state // empty' <<<"$coord_info" 2>/dev/null) || coord_state=''
+  coord_status=$(jq -r '.status.state // empty' <<<"$coord_info" 2>/dev/null) || coord_status=''
   sendrc=0
-  hc send "$LANE_COORDINATOR" -- "$msg" >/dev/null || sendrc=$?
+  if [ "$coord_state" = live ] && { [ "$coord_status" = working ] || [ "$coord_status" = blocked ] ||
+    [ -s "$statedir/app-queue-$key.txt" ]; }; then
+    sendrc=9
+  else
+    hc send "$LANE_COORDINATOR" -- "$msg" >/dev/null || sendrc=$?
+  fi
   if [ "$sendrc" -eq 0 ]; then
     printf 'lane.sh: stored the report at %s\n' "$report"
     exit 0
@@ -633,12 +645,11 @@ if [ "$app" = 1 ]; then
       "lane_note=$(jq -r '.labels.lane_note // ""' <<<"$info")" >/dev/null || true
     die "the coordinator $LANE_COORDINATOR did not take the notice (blocked or gone?); lane_state is unchanged, run lane.sh $cmd again"
   fi
-  # Coordinator refused (blocked) and keeps the new labels: queue the notice for a detached deliverer.
+  # The coordinator cannot take it now (9), and the lane keeps its new labels: queue the notice for a detached deliverer.
   umask 077
   mkdir -p "$statedir"
   case $cmd in escalate) kind=escalation ;; milestone) kind=milestone ;; *) kind="done" ;; esac
   msg_q=$(printf '%s' "$msg" | tr '\t\n\r' '   ')
-  key=${LANE_COORDINATOR//[!A-Za-z0-9_-]/_}
   printf '%s\t%s\t%s\t%s\n' "$kind" "$HC_TERMINAL_ID" "$report" "$msg_q" >>"$statedir/app-queue-$key.txt"
   detach="nohup"
   if command -v setsid >/dev/null; then detach="setsid"; fi
