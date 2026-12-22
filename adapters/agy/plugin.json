@@ -1,0 +1,11 @@
+{
+  "name": "herdr-spawn",
+  "displayName": "Herdr Spawn",
+  "version": "1.0.0",
+  "description": "Herdr pane/tab lane spawning, stop-hook enforcement, coordinator question-dialog guard, and coordinator/orchestrator rule injection for Antigravity.",
+  "author": {
+    "name": "mateo-di",
+    "url": "https://github.com/mateo-di"
+  },
+  "repository": "https://github.com/mateo-di/herdr-spawn"
+}
