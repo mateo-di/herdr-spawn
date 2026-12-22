@@ -384,7 +384,7 @@ deliver_peers() {
     def has_id($arr; $id): ($arr | index($id)) != null;
     . as $all
     | [ $all[]
-        | select(.type == "fact-query")
+        | select(.type == "fact-query" and (.to | type) == "string" and .to != "")
         | select(has_id($delivered; .id) and (has_id($superseded; .id) | not) and (has_id($expired; .id) | not) and (has_id($timedout; .id) | not))
         | . as $q
         | select(([ $all[] | select(.type == "fact-reply"
@@ -400,7 +400,7 @@ deliver_peers() {
       | . as $q
       | (if ($q.to_addr // "") != "" then ($cur | map(select(.pane_id == $q.to_addr)) | .[0]) else ($cur | map(select(.name == $q.to)) | .[0]) end) as $t
       | select($t == null or $t.state == "done" or ($q.expires_at != null and $now >= $q.expires_at))
-      | [ ($q.id | clean), ($q.from | clean), (($q.from_addr // "-") | clean), ($q.to | clean), ($q.ref | clean), (($q.file // "") | clean) ]
+      | [ ($q.id | clean), ($q.from | clean), (($q.from_addr // "-") | clean), (($q.to // "") | clean), ($q.ref | clean), (($q.file // "") | clean) ]
       | join("\u001f")
     ' <<<"$open_queries")
     if [ -n "$timed_rows" ]; then

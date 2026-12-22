@@ -172,7 +172,7 @@ if [ "${1:-}" = "--peer" ]; then
       def has_id($arr; $id): ($arr | index($id)) != null;
       . as $all
       | [ $all[]
-          | select(.type == "fact-query" and .to_addr == $target)
+          | select(.type == "fact-query" and .to_addr == $target and (.to | type) == "string" and .to != "")
           | select(has_id($delivered; .id) and (has_id($superseded; .id) | not) and (has_id($expired; .id) | not) and (has_id($timedout; .id) | not))
           | . as $q
           | select(([ $all[] | select(.type == "fact-reply"
@@ -326,7 +326,7 @@ if [ "${1:-}" = "--peer" ]; then
       gone_timed=$(jq -r '
         def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
         .[]
-        | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), (.to | clean), (.ref | clean), ((.file // "") | clean)]
+        | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
         | join("\u001f")
       ' <<<"$open_queries")
       while IFS=$'\x1f' read -r tid tfrom tfa tto tref tfile; do
@@ -341,7 +341,7 @@ if [ "${1:-}" = "--peer" ]; then
       def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
       .[]
       | select(.expires_at != null and $now >= .expires_at)
-      | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), (.to | clean), (.ref | clean), ((.file // "") | clean)]
+      | [(.id | clean), (.from | clean), ((.from_addr // "-") | clean), ((.to // "") | clean), (.ref | clean), ((.file // "") | clean)]
       | join("\u001f")
     ' <<<"$open_queries")
     if [ -n "$timed_rows" ]; then
@@ -412,7 +412,7 @@ umask 077
 mkdir -p "$state"
 
 coalesce=${HERDR_SPAWN_DONE_COALESCE_SEC:-3}
-[[ $coalesce =~ ^[0-9]{1,4}$ ]] || coalesce=0
+if [[ $coalesce =~ ^[0-9]{1,4}$ ]]; then coalesce=$((10#$coalesce)); else coalesce=0; fi
 first_seen=''
 
 # A live pid in the lock means another deliverer owns this coordinator.

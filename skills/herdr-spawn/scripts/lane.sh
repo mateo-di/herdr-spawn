@@ -769,7 +769,7 @@ if [ "$app" = 1 ]; then
   coord_state=$(jq -r '.state // empty' <<<"$coord_info" 2>/dev/null) || coord_state=''
   coord_status=$(jq -r '.status.state // empty' <<<"$coord_info" 2>/dev/null) || coord_status=''
   coalesce=${HERDR_SPAWN_DONE_COALESCE_SEC:-3}
-  [[ $coalesce =~ ^[0-9]{1,4}$ ]] || coalesce=0
+  if [[ $coalesce =~ ^[0-9]{1,4}$ ]]; then coalesce=$((10#$coalesce)); else coalesce=0; fi
   sendrc=0
   if [ "$coord_state" = live ] && { [ "$coord_status" = working ] || [ "$coord_status" = blocked ] ||
     [ -s "$statedir/app-queue-$key.txt" ]; }; then
