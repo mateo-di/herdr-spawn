@@ -2,7 +2,7 @@
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
 #                           lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" [<detail-file>] | events [...] | peers | wait-event ...
-#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>] | events [...] | peers
+#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>] | events [...] | peers
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
 # but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -245,7 +245,22 @@ case $cmd in
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
-  board) { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ -n "$2" ]; }; } || die "$usage" ;;
+  board)
+    shift
+    coord_arg=
+    board_detail=0
+    board_tree=0
+    board_json=0
+    for arg; do
+      case $arg in
+        --detail) board_detail=1 ;;
+        --tree) board_tree=1 ;;
+        --json) board_json=1 ;;
+        ''|-*) die "$usage" ;;
+        *) [ -z "$coord_arg" ] || die "$usage"; coord_arg=$arg ;;
+      esac
+    done
+    ;;
   *) die "$usage" ;;
 esac
 
@@ -347,7 +362,6 @@ if [ "$cmd" = restore ]; then
 fi
 
 if [ "$cmd" = board ]; then
-  coord_arg=${2:-}
   if [ "$app" = 1 ]; then
     if [ -n "$coord_arg" ]; then
       info=$(unset HC_TERMINAL_ID; hc get "$coord_arg" --json 2>/dev/null) || die "no terminal $coord_arg"
@@ -366,31 +380,20 @@ if [ "$cmd" = board ]; then
     fi
   fi
 
-  failed=0
-  total=0
-  if [ "$app" = 0 ]; then
-    lanes_json=$(herdr agent list 2>/dev/null | jq -nc --arg c "$coordinator" '
-      def s: if . == null then null else tostring end;
-      input | if (.result.agents | type) != "array" then error("no agents array") else
-      (.result.agents) as $all
-      | ([$all[] | select(type == "object") | (.tokens | if type == "object" then . else {} end) | select(.lane_state == "working") | (.lane_of // empty)] | unique) as $busy
-      | [$all[] | select(type == "object")
-        | (.tokens | if type == "object" then . else {} end) as $t
-        | select(($t.lane_of | s) == $c)
-        | {mode:"tui", name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s), waiting_on_lanes:(($t.lane_mode | s) == "orchestrator" and (.pane_id | IN($busy[])))}] end') || die "could not list agents"
-  else
-    ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
-    addresses=$(jq -nr --arg c "$coordinator" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || die "could not list terminals"
-    gets=
+  # Reads the lanes of one parent from the $ls_json snapshot, one hc get each, into read_lanes. Adds to read_total
+  # and read_failed, so it must not run in a subshell.
+  board_app_lanes() { # <parent>
+    local parent=$1 addresses addr info rec gets=
+    addresses=$(jq -nr --arg c "$parent" 'input | if (.terminals | type) != "array" then error("no terminals array") else .terminals[] | select(type == "object" and .parent == $c) | .address | strings end' <<<"$ls_json" 2>/dev/null) || return 1
     while IFS= read -r addr; do
       [ -n "$addr" ] || continue
-      total=$((total + 1))
-      info=$(unset HC_TERMINAL_ID; hc get "$addr" --json 2>/dev/null) || { failed=$((failed + 1)); continue; }
+      read_total=$((read_total + 1))
+      info=$(unset HC_TERMINAL_ID; hc get "$addr" --json 2>/dev/null) || { read_failed=$((read_failed + 1)); continue; }
       rec=$(jq -c 'if type == "object" then . else empty end' <<<"$info" 2>/dev/null) || rec=
-      [ -n "$rec" ] || { failed=$((failed + 1)); continue; }
+      [ -n "$rec" ] || { read_failed=$((read_failed + 1)); continue; }
       gets="$gets$rec"$'\n'
     done <<<"$addresses"
-    lanes_json=$(jq -s --arg c "$coordinator" '
+    read_lanes=$(jq -sc --arg c "$parent" '
       def s: if . == null then null else tostring end;
       [.[] | (.labels | if type == "object" then . else {} end) as $l
         | (.status | if type == "object" then . else {} end) as $st
@@ -401,29 +404,79 @@ if [ "$cmd" = board ]; then
             and (.foreground.argv == .argv
               or ((.foreground.argv[0] // "" | split("/") | last // "" | ltrimstr("-")) != (.argv[0] // "" | split("/") | last // "")))) as $launch_live
         | {mode:"app", name:(if .name == null or .name == "" then .address else .name end | s), at:(.address | s), lane_state:($l.lane_state | s), lane_note:($l.lane_note | s), lane_report:($l.lane_report | s), goal_startup:($l.goal_startup | s), goal_id:($l.goal_id | s), session_id:($l["claude.session"] | s), claude_cwd:($l["claude.cwd"] | s), agent_status:($st.state | s), agent_msg:($st.msg | s), term_state:(.state | s), launch_live:$launch_live, created_at:(if (.created_ms | type) == "number" then (.created_ms / 1000 | floor) else null end), lane_mode:($l.lane_mode | s)}]' <<<"$gets")
-    orch_addrs=$(jq -r '.[] | select(.lane_mode == "orchestrator") | .at // empty' <<<"$lanes_json")
-    if [ -n "$orch_addrs" ]; then
-      busy=()
-      while IFS= read -r oa; do
-        [ -n "$oa" ] || continue
-        if "$here/lanes-of.sh" app "$oa" 2>/dev/null | jq -se 'any(.[]; .state == "live" and .l.lane_state == "working")' >/dev/null; then
-          busy+=("$oa")
-        fi
-      done <<<"$orch_addrs"
-      if [ "${#busy[@]}" -gt 0 ]; then
-        # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
-        lanes_json=$(jq -c 'map(. + {waiting_on_lanes: (.at | IN($ARGS.positional[]))})' --args "${busy[@]}" <<<"$lanes_json")
-      fi
-    fi
+  }
+
+  # Prints {<path>: <header>} for a report that carries any of the structured fields in its first 20 lines.
+  board_report_header() { # <path>
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 0
+    # shellcheck disable=SC2016 # $p and $fields are jq variables, not shell variables.
+    { head -n 20 -- "$1" 2>/dev/null || true; } | jq -Rsc --arg p "$1" '
+      ["status", "done", "verified", "artifacts", "next", "needs"] as $fields
+      | [split("\n")[]
+          | capture("^\\s*(?:-\\s+)?(?:\\*\\*)?(?<key>status|done|verified|artifacts|next|needs)(?:\\*\\*)?\\s*:(?:\\*\\*)?(?<value>.*)$"; "i")
+          | {key: (.key | ascii_downcase), value: (.value | gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ") | gsub("^\\s+|\\s+$"; ""))}
+          | select(.value != "")]
+      | select(length > 0)
+      | (reverse | from_entries) as $h
+      | {($p): ($fields | map({key: ., value: $h[.]}) | from_entries)}'
+  }
+
+  # Every lane carries its own lanes in .children when it is an orchestrator, read from the one listing.
+  failed=0
+  total=0
+  child_failed=0
+  child_total=0
+  if [ "$app" = 0 ]; then
+    lanes_json=$(herdr agent list 2>/dev/null | jq -nc --arg c "$coordinator" '
+      def s: if . == null then null else tostring end;
+      input | if (.result.agents | type) != "array" then error("no agents array") else
+      [.result.agents[] | select(type == "object")
+        | (.tokens | if type == "object" then . else {} end) as $t
+        | {mode:"tui", lane_of:($t.lane_of | s), name:(if .name == null or .name == "" then .pane_id else .name end | s), at:(.pane_id | s), lane_mode:($t.lane_mode | s), lane_state:($t.lane_state | s), lane_note:($t.lane_note | s), lane_report:($t.lane_report | s), goal_startup:($t.goal_startup | s), goal_id:($t.goal_id | s), session_id:((.agent_session | if type == "object" then .value else null end) | s), claude_cwd:null, agent_status:((.agent_status // "unknown") | s)}] as $all
+      | [$all[] | select(.lane_of == $c)
+        | .at as $at
+        | .children = (if .lane_mode == "orchestrator" and $at != null then [$all[] | select(.lane_of == $at)] else [] end)] end') || die "could not list agents"
+  else
+    ls_json=$(unset HC_TERMINAL_ID; hc ls --json 2>/dev/null) || die "could not list terminals"
+    read_total=0
+    read_failed=0
+    board_app_lanes "$coordinator" || die "could not list terminals"
+    total=$read_total
+    failed=$read_failed
+    lanes_json=$read_lanes
+    read_total=0
+    read_failed=0
+    child_sets=
+    while IFS= read -r orch_at; do
+      [ -n "$orch_at" ] || continue
+      board_app_lanes "$orch_at" || continue
+      child_sets="$child_sets$(jq -c --arg at "$orch_at" '{($at): .}' <<<"$read_lanes")"$'\n'
+    done < <(jq -r '.[] | select(.lane_mode == "orchestrator") | .at // empty' <<<"$lanes_json")
+    child_total=$read_total
+    child_failed=$read_failed
+    # shellcheck disable=SC2016 # $kids is a jq variable, not a shell variable.
+    lanes_json=$(jq -c --slurpfile kids <(printf '%s' "$child_sets") \
+      '($kids | add // {}) as $k | map(.children = ($k[.at // ""] // []))' <<<"$lanes_json")
   fi
-  unread="lane.sh: could not read $failed of $total lane terminals"
+  board_warn() {
+    [ "$failed" = 0 ] || echo "lane.sh: could not read $failed of $total lane terminals" >&2
+    [ "$child_failed" = 0 ] || echo "lane.sh: could not read $child_failed of $child_total lane terminals under orchestrators" >&2
+  }
 
   if [ "$(jq 'length' <<<"$lanes_json")" -eq 0 ]; then
     [ "$failed" = 0 ] || [ "$failed" -lt "$total" ] || die "could not read $failed of $total lane terminals"
-    echo "no lanes for $coordinator"
-    "$here/lane-board.sh" summary "$coordinator" || true
-    [ "$failed" = 0 ] || echo "$unread" >&2
-    exit 0
+    if [ "$board_json" = 0 ]; then
+      echo "no lanes for $coordinator"
+      "$here/lane-board.sh" summary "$coordinator" || true
+      board_warn
+      exit 0
+    fi
+  fi
+
+  # Child lanes cost extra file reads, so only the views that show them look their files up.
+  shown_json=$lanes_json
+  if [ "$board_tree" = 1 ] || [ "$board_json" = 1 ]; then
+    shown_json=$(jq -c 'map(., .children[])' <<<"$lanes_json")
   fi
 
   unverified_ids=()
@@ -440,60 +493,147 @@ if [ "$cmd" = board ]; then
     | select(.lane_state == "working" and .goal_startup == "ready" and (.goal_id | type) == "string")
     | [.goal_id, (.session_id // "" | gsub("[\r\n\u001f]"; "")), (.claude_cwd // "" | gsub("[\r\n\u001f]"; ""))]
     | join("\u001f")
-  ' <<<"$lanes_json")
+  ' <<<"$shown_json")
   # shellcheck disable=SC2016 # $ARGS is a jq variable, not a shell variable.
   unverified_json=$(jq -nc '$ARGS.positional' --args ${unverified_ids[@]+"${unverified_ids[@]}"})
 
-  fmt='%-17s %-20s %-18s %-6s %s\n'
-  # shellcheck disable=SC2059
-  printf "$fmt" "STATUS" "LANE" "AT" "AGE" "NOTE"
-  jq -r --argjson unverified "$unverified_json" '
+  objectives=
+  headers=
+  if [ "$board_detail" = 1 ] || [ "$board_json" = 1 ]; then
+    while IFS= read -r gid; do
+      [[ $gid =~ ^g\.[[:alnum:]]{12}$ ]] && [ -r "$statedir/goals/$gid/goal.json" ] || continue
+      objectives="$objectives$(jq -c --arg g "$gid" '{($g): (.objective | strings | split("\n")[0] // "")}' \
+        "$statedir/goals/$gid/goal.json" 2>/dev/null || true)"$'\n'
+    done < <(jq -r '[.[].goal_id | strings] | unique[]' <<<"$shown_json")
+    while IFS= read -r path; do
+      headers="$headers$(board_report_header "$path" || true)"$'\n'
+    done < <(jq -r '[.[].lane_report | strings | select(startswith("/") and (test("\\p{Cc}") | not))] | unique[]' <<<"$shown_json")
+  fi
+
+  # One object per lane, sorted by urgency and then age. --json prints it; the tables are cut from it.
+  board=$(jq -c --argjson unverified "$unverified_json" \
+    --slurpfile objectives <(printf '%s' "$objectives") --slurpfile headers <(printf '%s' "$headers") '
     def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ");
+    def filled: . != null and . != "" and . != "-";
     def pad2(n): if n < 10 then "0\(n)" else "\(n)" end;
     def epoch_of($r):
       (($r // "") | split("/") | (last // "") | rtrimstr(".md")) as $base
       | ($base | split("-")[0] // "") as $e
       | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end);
-    map(
-      (epoch_of(.lane_report) // .created_at) as $epoch
-      | (if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
-         elif .lane_state == "escalated" then "needs-coordinator"
-         elif .goal_startup == "pending" then "starting"
-         elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
-         elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then (if .waiting_on_lanes then "waiting" else "stopped" end)
-         elif .lane_state == "working" then "working"
-         elif .lane_state == "done" then "done"
-         else "unknown" end) as $status
-      | (["needs-human","needs-coordinator","exited","stopped","starting","waiting","working","done","unknown"] | index($status)) as $rank
+    def status($waiting):
+      if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
+      elif .lane_state == "escalated" then "needs-coordinator"
+      elif .goal_startup == "pending" then "starting"
+      elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
+      elif .lane_state == "working" and (.agent_status == "idle" or .agent_status == "done") then (if $waiting then "waiting" else "stopped" end)
+      elif .lane_state == "working" then "working"
+      elif .lane_state == "done" then "done"
+      else "unknown" end;
+    # What a report asks for counts only while the lane is still in the state that report declared.
+    def next_step($status; $header):
+      if $status == "needs-coordinator" and ($header.needs | filled) and ($header.needs | test("^none\\.?$"; "i") | not) then "coordinator: " + $header.needs
+      elif ($status | IN("done", "needs-coordinator", "working")) and ($header.next | filled) then $header.next
+      else {"needs-human": "human: answer dialog", "needs-coordinator": "coordinator: reply", "exited": "coordinator: inspect",
+        "stopped": "coordinator: nudge", "starting": "lane: starting", "waiting": "orchestrator: waiting on lanes",
+        "working": "lane: working", "done": "coordinator: verify & integrate"}[$status] // "coordinator: inspect" end;
+    def rollup:
+      map(.status) as $s
+      | def n($x): [$s[] | select(. == $x)] | length;
+      {total: ($s | length), done: n("done"), working: n("working"), starting: n("starting"), needs_human: n("needs-human"),
+        needs_coordinator: n("needs-coordinator"), exited: n("exited"), stopped: n("stopped")};
+    def lane($children; $rollup):
+      ($rollup != null and ($rollup.working + $rollup.starting) > 0 and ($rollup.needs_human + $rollup.needs_coordinator) == 0) as $waiting
+      | status($waiting) as $status
+      | (epoch_of(.lane_report) // .created_at) as $epoch
       | (now | floor) as $now
-      | (($epoch // $now)) as $sortepoch
-      | (if $epoch == null then "-"
-         else
-           ([($now - $epoch), 0] | max) as $a
-           | if $a < 60 then "\($a)s"
-             elif $a < 3600 then "\($a / 60 | floor)m"
-             elif $a < 86400 then "\($a / 3600 | floor)h\(pad2($a % 3600 / 60 | floor))m"
-             else "\($a / 86400 | floor)d\(pad2($a % 86400 / 3600 | floor))h"
-             end
-         end) as $age
-      | (if (.mode == "app") and ($status | IN("stopped","working","needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) as $rawnote
-      | (($rawnote // "") | clean) as $n1
-      | (if ($n1 | length) > 60 then ($n1 | .[0:57] + "...") else $n1 end) as $n2
-      | (if (.lane_report | type) == "string" and (.lane_report | startswith("/")) and ($status | IN("done", "needs-coordinator", "working")) then ($n2 + "  " + (.lane_report | clean | if length > 120 then .[0:117] + "..." else . end)) else $n2 end) as $n3
-      | (if $status == "working" and (.goal_id | type) == "string" and (.goal_id | IN($unverified[])) then (if $n3 == "" then "(goal unverified)" else $n3 + "  (goal unverified)" end) else $n3 end) as $note
-      | (.name // "" | clean) as $name
-      | {status: $status, rank: $rank, sortepoch: $sortepoch, name: $name, at: (.at // "" | clean), age: $age, note: $note}
-    )
-    | sort_by([.rank, .sortepoch])
-    | .[]
-    | [.status, .name, .at, .age, .note]
-    | join("\u001f")
-  ' <<<"$lanes_json" | while IFS=$'\x1f' read -r status name at age note; do
-    # shellcheck disable=SC2059
-    printf "$fmt" "$status" "$name" "$at" "$age" "$note"
-  done
+      | (if $epoch == null then null else [($now - $epoch), 0] | max end) as $a
+      | (($headers | add // {})[.lane_report // ""]) as $header
+      | (($objectives | add // {})[.goal_id // ""]) as $objective
+      | {
+          status: $status,
+          name: (.name // "" | clean),
+          at: (.at // "" | clean),
+          lane_mode: (.lane_mode | if . == null then null else clean end),
+          age: (if $a == null then "-"
+            elif $a < 60 then "\($a)s"
+            elif $a < 3600 then "\($a / 60 | floor)m"
+            elif $a < 86400 then "\($a / 3600 | floor)h\(pad2($a % 3600 / 60 | floor))m"
+            else "\($a / 86400 | floor)d\(pad2($a % 86400 / 3600 | floor))h" end),
+          age_sec: $a,
+          note: ((if (.mode == "app") and ($status | IN("stopped", "working", "needs-human")) and (.agent_msg != null and .agent_msg != "") then .agent_msg else .lane_note end) // "" | clean),
+          report_path: (if (.lane_report // "" | startswith("/")) then (.lane_report | clean) else null end),
+          goal_id: (.goal_id | if . == null then null else clean end),
+          goal_objective: ($objective | if . == null then null else clean end),
+          goal_unverified: ($status == "working" and .goal_id != null and (.goal_id | IN($unverified[]))),
+          report_header: $header,
+          next_step: next_step($status; $header),
+          rollup: $rollup,
+          children: $children,
+          rank: (["needs-human","needs-coordinator","exited","stopped","starting","waiting","working","done","unknown"] | index($status)),
+          epoch: ($epoch // $now)
+        };
+    def by_urgency: sort_by([.rank, .epoch]) | map(del(.rank, .epoch));
+    map(
+      (.children | map(lane([]; null)) | by_urgency) as $children
+      | lane($children; if .lane_mode == "orchestrator" then ($children | rollup) else null end)
+    ) | by_urgency
+  ' <<<"$lanes_json")
+
+  if [ "$board_json" = 1 ]; then
+    peer_board=$("$here/lane-board.sh" summary "$coordinator") || true
+    jq -c --arg c "$coordinator" --arg peer "$peer_board" \
+      '{coordinator: $c, lanes: ., peer_board: (if $peer == "" then null else $peer end)}' <<<"$board"
+    board_warn
+    exit 0
+  fi
+
+  jq -r --argjson detail "$board_detail" --argjson tree "$board_tree" '
+    def pad(n): if length < n then . + (" " * (n - length)) else . end;
+    def cut(n): if length > n then .[0:n - 3] + "..." else . end;
+    def dash: if . == null or . == "" then "-" else . end;
+    def alerts: [
+      (if .needs_human > 0 then "\(.needs_human) needs-human!" else empty end),
+      (if .needs_coordinator > 0 then "\(.needs_coordinator) needs-coordinator!" else empty end),
+      (if .exited > 0 then "\(.exited) exited!" else empty end),
+      (if .stopped > 0 then "\(.stopped) stopped!" else empty end)];
+    def progress: ["\(.done)/\(.total) done",
+      (if .working > 0 then "\(.working) working" else empty end),
+      (if .starting > 0 then "\(.starting) starting" else empty end)];
+    def has_lanes: .rollup != null and .rollup.total > 0;
+    def note_row:
+      [(.note | cut(60)),
+        (if has_lanes then "[orch: " + (.rollup | progress + alerts | join(", ")) + "]" else empty end)] as $parts
+      | ($parts | map(select(. != "")) | join("  ")) as $n
+      | (if .report_path != null and (.status | IN("done", "needs-coordinator", "working")) then $n + "  " + (.report_path | cut(120)) else $n end) as $n
+      | (if .goal_unverified then (if $n == "" then "" else $n + "  " end) + "(goal unverified)" else $n end) as $n
+      | [(.status | pad(17)), (.shown | pad(20)), (.at | pad(18)), (.age | pad(6)), $n] | join(" ");
+    def detail_row:
+      (if .report_header.done != null and .report_header.done != "-" then .report_header.done else .note end) as $done
+      | [(if has_lanes then (.rollup | progress + alerts | join(", ")) else empty end), $done] as $did
+      | [(if has_lanes then (.rollup | alerts | join(", ")) else empty end), .next_step] as $next
+      | [(.status | pad(18)), (.shown | pad(20)),
+          ((if .lane_mode == "orchestrator" then "orch" else (.lane_mode | dash | cut(6)) end) | pad(6)),
+          ((if .goal_unverified then "(unverified) " else "" end) + (.goal_objective // "") | dash | cut(40) | pad(40)),
+          ($did | map(select(. != "")) | join("; ") | dash | cut(40) | pad(40)),
+          ($next | map(select(. != "")) | join("; ") | cut(30) | pad(30)), .age] | join(" ");
+    (if $detail == 1
+      then [("STATUS" | pad(18)), ("LANE" | pad(20)), ("MODE" | pad(6)), ("GOAL" | pad(40)), ("DONE" | pad(40)), ("NEXT" | pad(30)), "AGE"]
+      else [("STATUS" | pad(17)), ("LANE" | pad(20)), ("AT" | pad(18)), ("AGE" | pad(6)), "NOTE"] end | join(" ")),
+    (.[]
+      | (. + {shown: .name}),
+        (if $tree == 1 then .children | to_entries[] as $e | $e.value + {shown: ((if $e.key == length - 1 then "└─ " else "├─ " end) + $e.value.name)} else empty end)
+      | if $detail == 1 then detail_row else note_row end)
+  ' <<<"$board"
+
   "$here/lane-board.sh" summary "$coordinator" || true
-  [ "$failed" = 0 ] || echo "$unread" >&2
+  # An orchestrator hears of its own lanes; this coordinator only needs to know that some of their events expired.
+  while IFS=$'\x1f' read -r orch_at orch_name; do
+    orch_board=$("$here/lane-board.sh" summary "$orch_at") || continue
+    if [[ $orch_board =~ [^0-9][1-9][0-9]*\ expired\)$ ]]; then
+      echo "orch $orch_name $orch_board"
+    fi
+  done < <(jq -r '.[] | select(.lane_mode == "orchestrator" and .at != "") | [.at, .name] | join("\u001f")' <<<"$board")
+  board_warn
   exit 0
 fi
 

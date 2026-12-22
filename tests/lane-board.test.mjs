@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,7 @@ const args = process.argv.slice(2);
 const base = path.basename(process.argv[1]);
 const calls = process.env.CALLS_FILE;
 const record = () => { if (calls) fs.appendFileSync(calls, base + ' ' + args.join(' ') + '\\n'); };
+if (base === 'hc' && process.env.READS_FILE) fs.appendFileSync(process.env.READS_FILE, args.join(' ') + '\\n');
 const failLs = process.env.FAIL_LS === '1';
 const lsRaw = process.env.LS_RAW;
 const getMode = (process.env.GET_MODE || '').split(',').reduce((m, kv) => { const [k, v] = kv.split('='); if (k) m[k] = v; return m; }, {});
@@ -439,4 +440,233 @@ test('board TUI survives a non-object element in the agent list', async t => {
       tokens: { lane_of: 'pOrch', lane_mode: 'unit', lane_state: 'working', lane_note: 'c', lane_report: '1-1-2', goal_startup: 'ready' } },
   });
   assert.match(stdout.split('\n').find(l => l.includes(' orch ')), /^waiting /);
+});
+
+const reportText = `- **Status:** done
+**Done**: shipped the \u001b[31mparser
+VERIFIED: npm test, 12 pass
+Artifacts: feat/x
+Next: verify and merge (coordinator)
+Needs: none
+
+Done: a later line that must not win
+`;
+
+// The same lanes on both surfaces: an orchestrator with own lanes, a lane with a structured report and a goal, and a
+// lane with a plain report.
+async function richBoard(t, surface, { orchChildren = ['working', 'done', 'blocked'], extra = [] } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-board-rich-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await makeStubs(root);
+  const now = Math.floor(Date.now() / 1000);
+  const goalId = 'g.abcDEF123456';
+  const state = join(root, 'state');
+  await mkdir(join(state, 'herdr-spawn', 'goals', goalId), { recursive: true });
+  await writeFile(join(state, 'herdr-spawn', 'goals', goalId, 'goal.json'),
+    JSON.stringify({ goal_id: goalId, objective: 'Ship the \u001b[1mparser for every report header that a lane can write\nsecond line', agent: 'codex', goal_mode: 'native' }));
+  const report = join(root, `${now - 60}-1-1.md`);
+  const legacy = join(root, `${now - 50}-1-1.md`);
+  const linked = join(root, `${now - 40}-1-1.md`);
+  await writeFile(report, reportText);
+  await writeFile(legacy, '# Report\n\nAll good.\n');
+  await symlink(report, linked);
+
+  const childStates = {
+    working: ['working', 'working'], blocked: ['working', 'blocked'], done: ['done', 'idle'],
+    escalated: ['escalated', 'idle'], stopped: ['working', 'idle'],
+  };
+  const lanes = [
+    { at: 'xOrch', name: 'orch', of: 'coord', mode: 'orchestrator', state: 'working', agent: 'idle', note: 'split in lanes', report: `${now - 90}-1-1` },
+    ...orchChildren.map((s, i) => ({ at: `xKid${i}`, name: `kid-${s}`, of: 'xOrch', mode: 'unit', state: childStates[s][0], agent: childStates[s][1], note: `note ${s}`, report: `${now - 10 - i}-1-1` })),
+    { at: 'xRep', name: 'reported', of: 'coord', mode: 'unit', state: 'done', agent: 'idle', note: 'raw note', report, goal: goalId },
+    { at: 'xLeg', name: 'legacy', of: 'coord', mode: 'driver', state: 'done', agent: 'idle', note: 'legacy note', report: legacy, goal: 'g.missing00000' },
+    { at: 'xLnk', name: 'linked', of: 'coord', mode: 'unit', state: 'done', agent: 'idle', note: 'linked note', report: linked },
+    ...extra,
+  ];
+  const dbFile = join(root, 'db.json');
+  const calls = join(root, 'reads');
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, XDG_STATE_HOME: state, HERDR_SPAWN_BOARD_DIR: join(root, 'board'), READS_FILE: calls };
+  const meta = l => ({ lane_of: l.of, lane_mode: l.mode, lane_state: l.state, lane_note: l.note, lane_report: l.report, goal_startup: 'ready', ...(l.goal ? { goal_id: l.goal } : {}) });
+  if (surface === 'tui') {
+    await writeFile(dbFile, JSON.stringify(Object.fromEntries(lanes.map(l => [l.at, { pane_id: l.at, name: l.name, agent: 'codex', agent_status: l.agent, tokens: meta(l) }]))));
+    Object.assign(env, { TUI_DB: dbFile, HERDR_ENV: '1', HERDR_PANE_ID: 'coord' });
+  } else {
+    const terminals = { coord: { address: 'coord', parent: null, name: 'coord', labels: {}, status: { state: 'idle' }, state: 'live' } };
+    for (const l of lanes) terminals[l.at] = { address: l.at, parent: l.of, name: l.name, labels: meta(l), status: { state: l.agent }, state: 'live' };
+    await writeFile(dbFile, JSON.stringify({ terminals }));
+    Object.assign(env, { APP_DB: dbFile, HERDR_ENV: '', HC_TERMINAL_ID: 'coord' });
+  }
+  const board = (args = [], more = {}) => run('bash', [join(scripts, 'lane.sh'), 'board', ...args], { cwd: root, env: { ...env, ...more }, timeout: 60000 });
+  return { root, now, goalId, report, legacy, calls, board };
+}
+
+const rowOf = (stdout, name) => {
+  const row = stdout.split('\n').find(l => l.includes(name));
+  assert.ok(row, `no row for ${name} in:\n${stdout}`);
+  return row;
+};
+
+for (const surface of ['tui', 'app']) {
+  test(`board ${surface}: a blocked own lane keeps an idle orchestrator from waiting, and the note rolls its lanes up`, async t => {
+    const { board } = await richBoard(t, surface);
+    const { stdout } = await board();
+    assert.deepEqual(stdout.split('\n')[0].trim().split(/\s+/), ['STATUS', 'LANE', 'AT', 'AGE', 'NOTE']);
+    assert.match(rowOf(stdout, 'orch '), /^stopped .*split in lanes {2}\[orch: 1\/3 done, 1 working, 1 needs-human!\]$/);
+    assert.doesNotMatch(stdout, /kid-/);
+  });
+
+  test(`board ${surface}: an orchestrator waits only while an own lane works and none needs an answer`, async t => {
+    const cases = [
+      [['working', 'done', 'working'], 'waiting', '1/3 done, 2 working'],
+      [['working', 'escalated'], 'stopped', '0/2 done, 1 working, 1 needs-coordinator!'],
+      [['stopped'], 'stopped', '0/1 done, 1 stopped!'],
+      [['done', 'done'], 'stopped', '2/2 done'],
+    ];
+    for (const [orchChildren, status, label] of cases) {
+      const { stdout } = await (await richBoard(t, surface, { orchChildren })).board();
+      const row = rowOf(stdout, 'orch ');
+      assert.ok(row.startsWith(`${status} `), row);
+      assert.ok(row.endsWith(`[orch: ${label}]`), row);
+    }
+    const { stdout } = await (await richBoard(t, surface, { orchChildren: [] })).board();
+    assert.match(rowOf(stdout, 'orch '), /^stopped .*split in lanes$/);
+  });
+
+  test(`board ${surface} --detail shows goals, structured reports, rollups and next steps`, async t => {
+    const { board } = await richBoard(t, surface);
+    const { stdout } = await board(['--detail']);
+    const [head, ...rows] = stdout.trimEnd().split('\n');
+    assert.deepEqual(head.split(/\s+/), ['STATUS', 'LANE', 'MODE', 'GOAL', 'DONE', 'NEXT', 'AGE']);
+    assert.equal(rows.length, 4);
+    const cell = (row, col, next) => row.slice(head.indexOf(col), next ? head.indexOf(next) : undefined).trim();
+    const reported = rowOf(stdout, 'reported');
+    assert.equal(cell(reported, 'GOAL', 'DONE'), 'Ship the  [1mparser for every report ...');
+    assert.equal(cell(reported, 'DONE', 'NEXT'), 'shipped the  [31mparser');
+    assert.equal(cell(reported, 'NEXT', 'AGE'), 'verify and merge (coordinator)');
+    assert.match(cell(reported, 'AGE'), /^1m$/);
+    const legacy = rowOf(stdout, 'legacy');
+    assert.equal(cell(legacy, 'MODE', 'GOAL'), 'driver');
+    assert.equal(cell(legacy, 'GOAL', 'DONE'), '-');
+    assert.equal(cell(legacy, 'DONE', 'NEXT'), 'legacy note');
+    assert.equal(cell(legacy, 'NEXT', 'AGE'), 'coordinator: verify & integ...');
+    const orch = rowOf(stdout, 'orch ');
+    assert.equal(cell(orch, 'MODE', 'GOAL'), 'orch');
+    assert.equal(cell(orch, 'DONE', 'NEXT'), '1/3 done, 1 working, 1 needs-human!; ...');
+    assert.equal(cell(orch, 'NEXT', 'AGE'), '1 needs-human!; coordinator...');
+    assert.doesNotMatch(stdout, bad);
+  });
+
+  test(`board ${surface} --tree lists own lanes by urgency under their orchestrator`, async t => {
+    const { board } = await richBoard(t, surface);
+    for (const args of [['--tree'], ['--tree', '--detail'], ['--detail', 'coord', '--tree']]) {
+      const lines = (await board(args)).stdout.trimEnd().split('\n').slice(1);
+      const at = lines.findIndex(l => l.startsWith('stopped') && l.includes(' orch '));
+      assert.match(lines[at + 1], /^needs-human +├─ kid-blocked /);
+      assert.match(lines[at + 2], /^working +├─ kid-working /);
+      assert.match(lines[at + 3], /^done +└─ kid-done /);
+      assert.equal(lines.length, 7);
+    }
+  });
+
+  test(`board ${surface} --json prints one object with nested lanes`, async t => {
+    const { board, report, legacy, goalId } = await richBoard(t, surface);
+    const { stdout } = await board(['--json', '--detail']);
+    const out = JSON.parse(stdout);
+    assert.deepEqual(Object.keys(out), ['coordinator', 'lanes', 'peer_board']);
+    assert.equal(out.coordinator, 'coord');
+    assert.equal(out.peer_board, null);
+    const by = Object.fromEntries(out.lanes.map(l => [l.name, l]));
+    assert.deepEqual(Object.keys(by.reported).sort(), ['age', 'age_sec', 'at', 'children', 'goal_id', 'goal_objective', 'goal_unverified', 'lane_mode', 'name', 'next_step', 'note', 'report_header', 'report_path', 'rollup', 'status']);
+    assert.deepEqual(by.reported.report_header, { status: 'done', done: 'shipped the  [31mparser', verified: 'npm test, 12 pass', artifacts: 'feat/x', next: 'verify and merge (coordinator)', needs: 'none' });
+    assert.equal(by.reported.report_path, report);
+    assert.equal(by.reported.goal_id, goalId);
+    assert.equal(by.reported.goal_objective, 'Ship the  [1mparser for every report header that a lane can write');
+    assert.equal(by.reported.goal_unverified, false);
+    assert.equal(by.reported.note, 'raw note');
+    assert.ok(by.reported.age_sec >= 60 && by.reported.age === '1m');
+    assert.equal(by.reported.rollup, null);
+    assert.deepEqual(by.reported.children, []);
+    assert.equal(by.legacy.report_header, null);
+    assert.equal(by.legacy.report_path, legacy);
+    assert.equal(by.legacy.goal_objective, null);
+    assert.equal(by.legacy.next_step, 'coordinator: verify & integrate');
+    assert.equal(by.linked.report_header, null, 'a symlinked report is not read');
+    assert.deepEqual(by.orch.rollup, { total: 3, done: 1, working: 1, starting: 0, needs_human: 1, needs_coordinator: 0, exited: 0, stopped: 0 });
+    assert.equal(by.orch.next_step, 'coordinator: nudge');
+    assert.equal(by.orch.report_path, null);
+    assert.deepEqual(by.orch.children.map(c => [c.name, c.status, c.next_step]), [
+      ['kid-blocked', 'needs-human', 'human: answer dialog'], ['kid-working', 'working', 'lane: working'], ['kid-done', 'done', 'coordinator: verify & integrate']]);
+
+    const none = await board(['nobody', '--json'], surface === 'app' ? { HC_TERMINAL_ID: 'xRep' } : {}).catch(e => e);
+    if (surface === 'tui') assert.equal(none.stdout, '{"coordinator":"nobody","lanes":[],"peer_board":null}\n');
+    else assert.match(none.stderr, /no terminal nobody/);
+    const empty = await board(['--json', 'xRep']);
+    assert.equal(empty.stdout, '{"coordinator":"xRep","lanes":[],"peer_board":null}\n');
+  });
+
+  test(`board ${surface}: a report's needs and next steps apply only in the state that declared them`, async t => {
+    const now = Math.floor(Date.now() / 1000);
+    const dir = await mkdtemp(join(tmpdir(), 'herdr-board-needs-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const file = join(dir, `${now}-1-1.md`);
+    await writeFile(file, 'Status: escalated\nNext: wait\nNeeds: pick A or B\n');
+    const lane = (at, state, agent) => ({ at, name: at, of: 'coord', mode: 'unit', state, agent, note: 'n', report: file });
+    const { board } = await richBoard(t, surface, { extra: [lane('xAsk', 'escalated', 'idle'), lane('xMile', 'working', 'working'), lane('xIdle', 'working', 'idle'), lane('xBlock', 'working', 'blocked')] });
+    const next = Object.fromEntries(JSON.parse((await board(['--json'])).stdout).lanes.map(l => [l.name, l.next_step]));
+    assert.equal(next.xAsk, 'coordinator: pick A or B');
+    assert.equal(next.xMile, 'wait');
+    assert.equal(next.xIdle, 'coordinator: nudge');
+    assert.equal(next.xBlock, 'human: answer dialog');
+  });
+}
+
+test('board rejects unknown flags, empty and extra coordinators', async t => {
+  const { board } = await richBoard(t, 'tui');
+  for (const args of [['--bogus'], ['-d'], ['a', 'b'], [''], ['--json', 'a', '--tree', 'b']]) {
+    await assert.rejects(board(args), /board \[--detail\] \[--tree\] \[--json\] \[<coordinator>\]/);
+  }
+});
+
+test('board app lists terminals once and reads every lane once', async t => {
+  const { board, calls } = await richBoard(t, 'app');
+  await board();
+  const reads = (await readFile(calls, 'utf8')).trim().split('\n');
+  assert.equal(reads.filter(r => r.startsWith('ls')).length, 1);
+  assert.deepEqual(reads.filter(r => r.startsWith('get')).sort(), ['xKid0', 'xKid1', 'xKid2', 'xLeg', 'xLnk', 'xOrch', 'xRep'].map(a => `get ${a} --json`));
+});
+
+test('board app warns about an unreadable lane under an orchestrator without failing', async t => {
+  const { board } = await richBoard(t, 'app');
+  const r = await board([], { GET_MODE: 'xKid2=fail' });
+  assert.match(r.stderr, /could not read 1 of 3 lane terminals under orchestrators/);
+  assert.match(rowOf(r.stdout, 'orch '), /\[orch: 1\/2 done, 1 working\]$/);
+});
+
+test('board keeps the report path last after an orchestrator rollup', async t => {
+  const path = '/tmp/herdr-spawn-reports-1000/1795731537-389430-26162.md';
+  const { board } = await richBoard(t, 'tui', { extra: [
+    { at: 'xOd', name: 'orchDone', of: 'coord', mode: 'orchestrator', state: 'done', agent: 'idle', note: 'integrated', report: path },
+    { at: 'xOdKid', name: 'odKid', of: 'xOd', mode: 'unit', state: 'done', agent: 'idle', note: 'k', report: '1-1-1' },
+  ] });
+  const row = rowOf((await board()).stdout, 'orchDone');
+  assert.ok(row.endsWith(`integrated  [orch: 1/1 done]  ${path}`), row);
+});
+
+test('board footer names an orchestrator whose own peer board has expired events', async t => {
+  const { root, board, now } = await richBoard(t, 'tui');
+  const mkBoard = async (coord, id, expires) => {
+    for (const d of ['board', `board/${coord}`, `board/${coord}/events`]) await mkdir(join(root, d), { recursive: true, mode: 0o700 });
+    await writeFile(join(root, 'board', coord, 'events', `${id}.json`), JSON.stringify({
+      id, ts: 1, from: 'a', from_addr: 'pA', to: 'b', to_addr: 'pB', type: 'dep-changed', ref: 'r', summary: 's', file: null, sha256: 'x', expires_at: expires,
+    }), { mode: 0o600 });
+  };
+  await mkBoard('coord', '1-1-1', now + 9999);
+  await mkBoard('xOrch', '2-1-1', now + 9999);
+  const calm = await board();
+  assert.match(calm.stdout, /^board: 1 event \(1 dep-changed, 0 expired\)$/m);
+  assert.doesNotMatch(calm.stdout, /^orch /m);
+  await mkBoard('xOrch', '3-1-1', now - 5);
+  assert.match((await board(['--detail'])).stdout, /\nboard: 1 event .*\norch orch board: 2 events \(2 dep-changed, 1 expired\)\n$/);
+  const json = JSON.parse((await board(['--json'])).stdout);
+  assert.equal(json.peer_board, 'board: 1 event (1 dep-changed, 0 expired)');
 });
