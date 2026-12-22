@@ -142,7 +142,7 @@ ensure_board_dirs() {
   validate_base_dir
   ensure_private_dir "$base_dir" "board base"
   ensure_private_dir "$b" "board"
-  for sub in events payloads locks state state/delivered state/superseded state/expired; do
+  for sub in events payloads locks state state/delivered state/superseded state/expired state/timed-out; do
     ensure_private_dir "$b/$sub" "board $sub"
   done
 }
@@ -250,7 +250,7 @@ read_events_json() {
     and (.from_addr | type) == "string" and (.from_addr | no_ctl)
     and (.to == null or ((.to | type) == "string" and (.to | no_ctl)))
     and (.to_addr == null or ((.to_addr | type) == "string" and (.to_addr | no_ctl)))
-    and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free"))
+    and (.type | type) == "string" and (.type | IN("artifact-ready", "dep-changed", "resource-lock", "resource-free", "fact-query", "fact-reply"))
     and (.ref | type) == "string" and (.ref | no_ctl)
     and (.summary | type) == "string" and (.summary | no_ctl)
     and (.file == null or ((.file | type) == "string" and (.file | no_ctl)))
@@ -315,8 +315,8 @@ resolve_coordinator() {
 
 validate_event_type() {
   case $1 in
-    artifact-ready|dep-changed|resource-lock|resource-free) return 0 ;;
-    *) die "invalid event type '$1' (allowed: artifact-ready, dep-changed, resource-lock, resource-free)" ;;
+    artifact-ready|dep-changed|resource-lock|resource-free|fact-query|fact-reply) return 0 ;;
+    *) die "invalid event type '$1' (allowed: artifact-ready, dep-changed, resource-lock, resource-free, fact-query, fact-reply)" ;;
   esac
 }
 
@@ -395,7 +395,7 @@ cmd_post() {
   [ "${#summary}" -le 79 ] || die "summary must be at most 79 characters (got ${#summary})"
   ! has_cntrl "$summary" || die "summary must not contain control characters or newlines"
 
-  if [ "$ev_type" = artifact-ready ] || [ "$ev_type" = dep-changed ]; then
+  if [ "$ev_type" = artifact-ready ] || [ "$ev_type" = dep-changed ] || [ "$ev_type" = fact-query ] || [ "$ev_type" = fact-reply ]; then
     [ -n "$detail_file" ] || die "$ev_type requires a detail file"
   fi
   if [ -n "$detail_file" ]; then
@@ -411,12 +411,17 @@ cmd_post() {
     case $ev_type in
       dep-changed) ttl=900 ;;
       resource-lock) ttl=180 ;;
+      fact-query|fact-reply) ttl=300 ;;
       artifact-ready|resource-free) ttl=0 ;;
     esac
   fi
 
+  if [ "$ev_type" = fact-query ] || [ "$ev_type" = fact-reply ]; then
+    [ "$has_to" = 1 ] || die "$ev_type requires --to <lane>"
+  fi
+
   if [ "$has_to" = 1 ]; then
-    if [ "$ev_type" != dep-changed ] && [ "$ev_type" != artifact-ready ]; then
+    if [ "$ev_type" != dep-changed ] && [ "$ev_type" != artifact-ready ] && [ "$ev_type" != fact-query ] && [ "$ev_type" != fact-reply ]; then
       die "--to is not allowed on $ev_type"
     fi
     local to_re='^[a-z][a-z0-9_-]{0,31}$'
@@ -568,6 +573,53 @@ cmd_post() {
   if [ "$is_dup" = 1 ]; then
     echo "lane.sh: duplicate event skipped"
     exit 0
+  fi
+
+  # Phase 3 1-hop anti-loop guardrail: at most 1 fact-query and 1 fact-reply per (from, to, ref).
+  if [ "$ev_type" = fact-query ]; then
+    local prior_queries
+    prior_queries=$(jq -r --arg from "$from" --arg from_addr "$from_addr" --arg to "$to" --arg to_addr "$to_addr" --arg ref "$ref" '
+      [ .[]
+        | select(.type == "fact-query" and .ref == $ref)
+        | select((.from == $from) or (.from_addr == $from_addr))
+        | select((.to == $to) or (.to_addr == $to_addr))
+      ] | length
+    ' <<<"$existing")
+    if [ "$prior_queries" -gt 0 ]; then
+      die "fact-query 1-hop limit reached for ($from -> $to, ref: $ref); use lane.sh escalate instead"
+    fi
+  elif [ "$ev_type" = fact-reply ]; then
+    local superseded_ids expired_ids timedout_ids open_queries prior_replies
+    superseded_ids=$(list_ids_json "$board/state/superseded")
+    expired_ids=$(list_ids_json "$board/state/expired")
+    timedout_ids=$(list_ids_json "$board/state/timed-out")
+    open_queries=$(jq -r \
+      --arg from "$from" --arg from_addr "$from_addr" \
+      --arg to "$to" --arg to_addr "$to_addr" --arg ref "$ref" \
+      --argjson now "$now" \
+      --argjson expired "$expired_ids" \
+      --argjson superseded "$superseded_ids" \
+      --argjson timedout "$timedout_ids" '
+      def has_id($arr; $id): ($arr | index($id)) != null;
+      [ .[]
+        | select(.type == "fact-query" and .ref == $ref)
+        | select((.from == $to) or (.from_addr == $to_addr))
+        | select((.to == $from) or (.to_addr == $from_addr))
+        | select((has_id($expired; .id) | not) and (has_id($superseded; .id) | not) and (has_id($timedout; .id) | not))
+        | select(.expires_at == null or $now < .expires_at)
+      ] | length
+    ' <<<"$existing")
+    [ "$open_queries" -gt 0 ] || die "no open fact-query from '$to' to '$from' for ref '$ref'"
+    prior_replies=$(jq -r --arg from "$from" --arg from_addr "$from_addr" --arg to "$to" --arg to_addr "$to_addr" --arg ref "$ref" '
+      [ .[]
+        | select(.type == "fact-reply" and .ref == $ref)
+        | select((.from == $from) or (.from_addr == $from_addr))
+        | select((.to == $to) or (.to_addr == $to_addr))
+      ] | length
+    ' <<<"$existing")
+    if [ "$prior_replies" -gt 0 ]; then
+      die "fact-reply already sent for ($from -> $to, ref: $ref); 1-hop limit reached"
+    fi
   fi
 
   # Budget check scoped by from_addr (owner resource-free is exempt; non-owner expired free counts).
@@ -735,8 +787,8 @@ cmd_post() {
     fi
   done <<<"$old_ids"
 
-  # Phase 2 delivery for targeted dep-changed events.
-  if [ "$ev_type" = dep-changed ] && [ "$has_to" = 1 ]; then
+  # Phase 2/3 delivery for targeted dep-changed, fact-query and fact-reply events.
+  if { [ "$ev_type" = dep-changed ] || [ "$ev_type" = fact-query ] || [ "$ev_type" = fact-reply ]; } && [ "$has_to" = 1 ]; then
     if [ "$app" = 1 ]; then
       local target_key=${to_addr//[!A-Za-z0-9_-]/_}
       local peer_lock="$board/deliver-$target_key.lock"
@@ -747,24 +799,32 @@ cmd_post() {
           peer_running=1
         fi
       fi
+      local delivered_now=0 detach=nohup
       if [ "$peer_running" = 0 ] && [ "$tstate" = live ] && { [ "$tstatus" = idle ] || [ "$tstatus" = "done" ]; }; then
         local envelope sendrc=0
         envelope=$(build_envelope "$from" "$ev_type" "$ref" "$summary" "$copied_file")
         HC_TERMINAL_ID="$from_addr" hc send "$to_addr" -- "$envelope" >/dev/null 2>&1 || sendrc=$?
         if [ "$sendrc" -eq 0 ]; then
           touch_marker "$board/state/delivered/$id"
-          printf 'lane.sh: posted dep-changed (%s); delivered to %s\n' "$id" "$to"
-          exit 0
+          delivered_now=1
         fi
       fi
-      local detach=nohup
       if command -v setsid >/dev/null 2>&1; then detach=setsid; fi
+      if [ "$delivered_now" = 1 ]; then
+        # An immediately delivered fact-query still needs a deliverer to watch for its unanswered timeout.
+        if [ "$ev_type" = fact-query ] && [ "$peer_running" = 0 ]; then
+          (umask 077; "$detach" "$here/lanes-deliver.sh" --peer "$to_addr" "$LANE_COORDINATOR" \
+            >>"$board/deliver-$target_key.log" 2>&1 </dev/null &)
+        fi
+        printf 'lane.sh: posted %s (%s); delivered to %s\n' "$ev_type" "$id" "$to"
+        exit 0
+      fi
       (umask 077; "$detach" "$here/lanes-deliver.sh" --peer "$to_addr" "$LANE_COORDINATOR" \
         >>"$board/deliver-$target_key.log" 2>&1 </dev/null &)
-      printf 'lane.sh: posted dep-changed (%s); %s is busy, queued for idle delivery\n' "$id" "$to"
+      printf 'lane.sh: posted %s (%s); %s is busy, queued for idle delivery\n' "$ev_type" "$id" "$to"
       exit 0
     else
-      printf 'lane.sh: posted dep-changed (%s); queued for idle delivery to %s\n' "$id" "$to"
+      printf 'lane.sh: posted %s (%s); queued for idle delivery to %s\n' "$ev_type" "$id" "$to"
       exit 0
     fi
   fi
@@ -802,7 +862,7 @@ cmd_events() {
     exit 0
   fi
 
-  local events delivered superseded expired now rows
+  local events delivered superseded expired timedout now rows
   events=$(read_events_json "$board/events")
   if [ "$(jq 'length' <<<"$events")" -eq 0 ]; then
     echo "no board events"
@@ -812,6 +872,7 @@ cmd_events() {
   delivered=$(list_ids_json "$board/state/delivered")
   superseded=$(list_ids_json "$board/state/superseded")
   expired=$(list_ids_json "$board/state/expired")
+  timedout=$(list_ids_json "$board/state/timed-out")
   now=$(date +%s)
 
   rows=$(jq -r \
@@ -822,6 +883,7 @@ cmd_events() {
     --argjson delivered "$delivered" \
     --argjson superseded "$superseded" \
     --argjson expired "$expired" \
+    --argjson timedout "$timedout" \
     '
     def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; " ");
     def has_id($arr; $id): ($arr | index($id)) != null;
@@ -830,11 +892,12 @@ cmd_events() {
       | (has_id($delivered; $id)) as $is_del
       | (has_id($superseded; $id)) as $is_sup
       | (has_id($expired; $id)) as $is_exp
-      | (if $is_del then "delivered"
+      | (has_id($timedout; $id)) as $is_to
+      | (if ($is_del and ($is_to | not)) then "delivered"
          elif $is_sup then "superseded"
-         elif $is_exp then "expired"
+         elif $is_exp or $is_to then "expired"
          elif (.type != "resource-lock" and .expires_at != null and $now >= .expires_at) then "expired"
-         elif (.type == "dep-changed" and .to != null) then "pending"
+         elif ((.type | IN("dep-changed", "fact-query", "fact-reply")) and .to != null) then "pending"
          else "posted" end) as $status
       | . + {status: $status}
     )
@@ -1009,10 +1072,11 @@ cmd_summary() {
     exit 0
   fi
 
-  local delivered superseded expired now
+  local delivered superseded expired timedout now
   delivered=$(list_ids_json "$board/state/delivered")
   superseded=$(list_ids_json "$board/state/superseded")
   expired=$(list_ids_json "$board/state/expired")
+  timedout=$(list_ids_json "$board/state/timed-out")
   now=$(date +%s)
 
   jq -r \
@@ -1020,11 +1084,12 @@ cmd_summary() {
     --argjson delivered "$delivered" \
     --argjson superseded "$superseded" \
     --argjson expired "$expired" \
+    --argjson timedout "$timedout" \
     '
     def clean: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "");
     def has_id($arr; $id): ($arr | index($id)) != null;
     length as $n
-    | ([.[] | select(has_id($expired; .id) or ((has_id($delivered; .id) | not) and (has_id($superseded; .id) | not) and .type == "dep-changed" and .to != null and .expires_at != null and $now >= .expires_at))] | length) as $exp
+    | ([.[] | select(has_id($expired; .id) or has_id($timedout; .id) or ((has_id($delivered; .id) | not) and (has_id($superseded; .id) | not) and (.type | IN("dep-changed", "fact-query", "fact-reply")) and .to != null and .expires_at != null and $now >= .expires_at))] | length) as $exp
     | (group_by(.type) | map("\(length) \(.[0].type | clean)") | join(", ")) as $types
     | "board: \($n) \(if $n == 1 then "event" else "events" end) (\($types), \($exp) expired)"
     ' <<<"$events"
