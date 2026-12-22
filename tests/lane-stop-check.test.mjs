@@ -79,6 +79,22 @@ test('lane-stop-check treats a TUI pane with a lane_mode token as a lane', async
   assert.match(stdout, /^You are a lane and have not reported yet\./);
 });
 
+test('lane-stop-check treats an app terminal with lane labels as a lane when LANE_MODE is unset', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'lane', name: 'lane', parent: 'coord', labels: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working', lane_report: 'r1' } },
+  ] });
+  const resumed = { HERDR_ENV: '0', HC_TERMINAL_ID: 'lane' };
+  for (let i = 0; i < 3; i++) {
+    assert.match((await f.runCheck(resumed)).stdout, /^You are a lane and have not reported yet\./);
+  }
+  // The fourth stop goes through, and the notice still finds the coordinator.
+  assert.equal((await f.runCheck(resumed)).stdout, '');
+  const sent = async () => (await f.hcCalls()).filter(call => call.startsWith('send '));
+  for (let i = 0; i < 50 && !(await sent()).length; i++) await new Promise(done => setTimeout(done, 50));
+  assert.deepEqual(await sent(), ['send coord lane']);
+});
+
 test('lane-stop-check stays silent without a lane token and with no lanes waiting', async t => {
   const f = await fixture(t);
   await f.setDb({ pane: {}, agents: [] });
@@ -166,7 +182,7 @@ test('lane-stop-check reads app state without HC_TERMINAL_ID', async t => {
   const ls = calls.filter(call => call.startsWith('ls '));
   const gets = calls.filter(call => call.startsWith('get '));
   assert.equal(ls.length, 1);
-  assert.equal(gets.length, 2);
+  assert.deepEqual(gets.map(call => call.split(' ')[1]).sort(), ['coord', 'w1:p2', 'w1:p3']);
   for (const call of [...ls, ...gets]) assert.match(call, / undefined$/);
 });
 
