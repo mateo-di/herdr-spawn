@@ -778,6 +778,11 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     cwd=$workdir
     [ -n "$cwd" ] || cwd=$PWD
     hc_argv=(--bg --json --name "$name" --cwd "$cwd" --parent "$HC_TERMINAL_ID" --outlive-parent)
+    # Ordinary spawns are not coordinated by the caller, and OpenCode's --auto emits transient OSC 7501
+    # blocked(permission) reports on every auto-accepted tool call; lane.sh still delivers via hc send.
+    if [ -z "$lane" ] || [ "$agent" = opencode ]; then
+      hc_argv+=(--no-notify)
+    fi
     hc_argv+=(--label "herdr.space=$space" --label "herdr.tab=$tab")
     if [ -n "$lane" ]; then
       hc_argv+=(--label "lane_of=$HC_TERMINAL_ID" --label "lane_mode=$lane" --label "lane_state=working" --label "lane_report=start-$goal_id"

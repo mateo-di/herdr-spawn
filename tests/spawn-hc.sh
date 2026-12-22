@@ -279,6 +279,7 @@ assert_spawn() {
   [[ $out == 't-child test-lane test-agent idle' ]]
   grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
   grep -Fxq 't-parent' "$TEST_ARGS"
+  if grep -Fxq -- '--no-notify' "$TEST_ARGS"; then exit 1; fi
   grep -Fxq 'lane_of=t-parent' "$TEST_ARGS"
   grep -Fxq 'lane_mode=unit' "$TEST_ARGS"
   grep -Fxq 'lane_state=working' "$TEST_ARGS"
@@ -291,8 +292,9 @@ out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" claude ordinary "$tmp/pro
 [[ $out == 't-child ordinary test-agent idle' ]]
 grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
 grep -Fxq 'herdr.tab=tb-parent' "$TEST_ARGS"
+grep -Fxq -- '--no-notify' "$TEST_ARGS"
 if grep -Fq -- --model "$TEST_ARGS"; then exit 1; fi
-printf '%s\n' 'PASS: ordinary same-tab launches get both labels without the UI or a model override'
+printf '%s\n' 'PASS: ordinary same-tab launches get both labels and --no-notify without the UI or a model override'
 
 mkdir -p "$tmp/trust-repo" "$tmp/claude"
 git -C "$tmp/trust-repo" init -q
@@ -375,11 +377,21 @@ printf '%s\n' 'PASS: a plain --tab launch keeps the caller space without --space
 out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --task complex opencode routed "$tmp/prompt")
 [[ $out == 't-child routed test-agent idle' ]]
 grep -Fxq 'herdr.tab=tb-parent' "$TEST_ARGS"
+grep -Fxq -- '--no-notify' "$TEST_ARGS"
 jq -es '.[-1].argv == ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", "Test brief"]' \
   "$TEST_CALLS" >/dev/null
 routed_config=$(find "$XDG_STATE_HOME/herdr-spawn" -path '*/oc.*/opencode.json')
 jq -e '. == {model: "openai/gpt-6.2-sol"}' "$routed_config" >/dev/null
-printf '%s\n' 'PASS: an ordinary routed OpenCode launch uses a private server and no lane plugin'
+printf '%s\n' 'PASS: an ordinary routed OpenCode launch uses a private server, --no-notify, and no lane plugin'
+
+: >"$TEST_ARGS"
+out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane unit --goal 'Verify OpenCode lane' opencode oc-lane "$tmp/prompt")
+[[ $out == 't-child oc-lane test-agent idle' ]]
+grep -Fxq -- '--parent' "$TEST_ARGS"
+grep -Fxq 't-parent' "$TEST_ARGS"
+grep -Fxq -- '--no-notify' "$TEST_ARGS"
+grep -Fxq 'lane_of=t-parent' "$TEST_ARGS"
+printf '%s\n' 'PASS: an OpenCode lane keeps parent placement and lane labels while passing --no-notify'
 
 assert_rejected() {
   local label=$1 out
