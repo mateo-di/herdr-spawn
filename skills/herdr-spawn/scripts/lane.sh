@@ -19,7 +19,7 @@
 # coordinator, and a lane without the exports reads its pane tokens or restores itself from that record.
 # In the Herdr app (HERDR_ENV not 1, HC_TERMINAL_ID set) the same state lives in hc labels on the lane's terminal.
 # No watcher runs there, so done, escalate and milestone send the notice to the coordinator themselves (or queue it for a
-# detached deliverer when the coordinator is busy), and hc notes the parent when a child is blocked, errors or exits.
+# detached deliverer when the coordinator is busy), and hc notes the parent when a non-OpenCode child lane is blocked, errors or exits.
 # Needs HC_TERMINAL_ID, LANE_COORDINATOR and LANE_MODE in a lane.
 set -euo pipefail
 
