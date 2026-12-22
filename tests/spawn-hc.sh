@@ -192,7 +192,14 @@ case "$1:$2" in
     jq -nc --arg space "$TEST_SPACE" --arg tab "$TEST_TAB" \
       '{labels: {"herdr.space": $space, "herdr.tab": $tab}}'
     ;;
-  get:t-child) printf '{"status":{"app":"%s","state":"%s"}}\n' "$(test-status)" "${TEST_CHILD_STATE:-idle}" ;;
+  get:t-child)
+    app=$(test-status)
+    state=${TEST_CHILD_STATE:-idle}
+    if [[ -n ${TEST_CHILD_STATE_LATE:-} && $(wc -l <"$TEST_STATUS") -gt 1 ]]; then
+      state=$TEST_CHILD_STATE_LATE
+    fi
+    printf '{"status":{"app":"%s","state":"%s"}}\n' "$app" "$state"
+    ;;
   get:t-lane) printf '%s\n' '{"labels":{"lane_of":"t-parent","lane_mode":"unit"}}' ;;
   get:done-name) printf '%s\n' '{"state":"finished"}' ;;
   get:live-name) printf '%s\n' '{"state":"live"}' ;;
@@ -556,6 +563,33 @@ grep -Fq 'do not respawn the lane' "$err"
 grep -Fq 'hc read t-child --lines 40' "$err"
 unset TEST_CHILD_STATE
 printf '%s\n' 'PASS: a blocked lane records goal_startup=blocked and exits 3'
+
+: >"$TEST_STATUS"
+: >"$TEST_LABEL"
+out=$(TEST_CHILD_STATE=blocked TEST_CHILD_STATE_LATE=working HERDR_SPAWN_BLOCKED_RECHECK=0.05 \
+  bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane unit \
+  --goal 'Check transient blocked' opencode oc-transient "$tmp/prompt")
+[[ $out == 't-child oc-transient test-agent working' ]]
+[[ $(wc -l <"$TEST_STATUS") -eq 2 ]]
+grep -Fxq 'goal_startup=ready' "$TEST_LABEL"
+printf '%s\n' 'PASS: an OpenCode lane clears a transient blocked flicker on recheck and records goal_startup=ready'
+
+: >"$TEST_STATUS"
+: >"$TEST_LABEL"
+err="$tmp/err"
+set +e
+out=$(TEST_CHILD_STATE=blocked HERDR_SPAWN_BLOCKED_RECHECK=0.05 \
+  bash "$repo/skills/herdr-spawn/scripts/spawn.sh" --tab "$tmp/work tree" --lane unit \
+  --goal 'Check persistent blocked' opencode oc-blocked "$tmp/prompt" 2>"$err")
+rc=$?
+set -e
+[[ $rc -eq 3 ]]
+[[ $out == 't-child oc-blocked test-agent blocked' ]]
+[[ $(wc -l <"$TEST_STATUS") -eq 2 ]]
+grep -Fxq 'goal_startup=blocked' "$TEST_LABEL"
+grep -Fq 'do not respawn the lane' "$err"
+grep -Fq 'hc read t-child --lines 40' "$err"
+printf '%s\n' 'PASS: an OpenCode lane that stays blocked on recheck still records goal_startup=blocked and exits 3'
 
 # Session names and colors: assert what each fake CLI was called with once the launch line ran.
 export TEST_UI_SHOWS_TAB=0
