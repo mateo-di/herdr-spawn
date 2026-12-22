@@ -2,10 +2,11 @@
 # Usage: lanes-deliver.sh <coordinator-terminal>
 #        lanes-deliver.sh --peer <target-terminal> <coordinator-terminal>
 # App mode only. Delivers queued lane notices to a coordinator terminal once it can take them:
-# a blocked coordinator (a dialog is open) cannot receive `hc send`, so lane.sh stores the notice
-# in app-queue-<key>.txt and starts this deliverer detached; it polls until the coordinator is
-# no longer blocked, then sends each queued notice with the lane as sender. Exits when the queue
-# drains or the coordinator is gone.
+# a blocked coordinator (a dialog is open) cannot receive `hc send`, and a working one would be
+# interrupted in mid-turn, so lane.sh stores the notice in app-queue-<key>.txt and starts this
+# deliverer detached; it polls until the coordinator is neither, drops stale notices, then sends the
+# rest as one message joined with " | ", with the first notice's lane as sender. Exits when the
+# queue drains or the coordinator is gone.
 # In --peer mode, drains undelivered dep-changed board events targeting <target-terminal> once
 # the target is idle or done, coalescing with " | ", dropping superseded events, and escalating
 # once to <coordinator-terminal> on expiry or target exit.
@@ -312,6 +313,8 @@ fi
 [ $# -eq 1 ] || { echo "usage: lanes-deliver.sh <coordinator-terminal>" >&2; exit 1; }
 
 coord=$1
+# The lane that started this deliverer leaves its id here; lookups must not mark that terminal's news as seen.
+unset HC_TERMINAL_ID
 interval=${HERDR_SPAWN_WATCH_INTERVAL:-5}
 state=${XDG_STATE_HOME:-$HOME/.local/state}/herdr-spawn
 key=${coord//[!A-Za-z0-9_-]/_}
@@ -392,10 +395,12 @@ while :; do
   fi
 
   status_state=$(printf '%s' "$info" | jq -r '.status.state // empty' 2>/dev/null || true)
-  if [ "$status_state" = "blocked" ]; then
-    sleep "$interval" & wait $!
-    continue
-  fi
+  case $status_state in
+    blocked|working)
+      sleep "$interval" & wait $!
+      continue
+      ;;
+  esac
 
   # Take the queue atomically; appends that arrive afterwards land in a fresh queue file.
   sending="$queue.sending.$$"
@@ -409,29 +414,27 @@ while :; do
     [ -n "$l" ] && lines+=("$l")
   done <"$sending"
 
-  i=0
-  while [ $i -lt ${#lines[@]} ]; do
-    line=${lines[$i]}
+  # Keep the notices still worth a turn, then send them together: every send costs the coordinator one turn.
+  valid_lines=() retry_lines=()
+  batch_msg='' sender='' seen=$'\n'
+  for line in ${lines[@]+"${lines[@]}"}; do
     IFS=$'\t' read -r kind lane report msg <<<"$line"
+    # A deliverer that died after its send leaves its lines for recovery, so the same notice can be here twice.
+    id="$kind"$'\t'"$lane"$'\t'"$report"
+    case $seen in *$'\n'"$id"$'\n'*) continue ;; esac
+    seen+="$id"$'\n'
     if [ "$kind" = "escalation" ] || [ "$kind" = "milestone" ]; then
       lrc=0
       laneinfo=$(hc get "$lane" --json 2>/dev/null) || lrc=$?
       if [ $lrc -eq 3 ]; then
         # The lane is gone; nobody waits for its notice.
         log "lane $lane is gone for queued $kind"
-        i=$((i + 1))
         continue
       fi
       if [ $lrc -ne 0 ]; then
-        # Retryable: put this line and every unsent line back on the queue; counts toward giving up.
-        sendfails=$((sendfails + 1))
         log "hc get $lane failed ($lrc) for a queued $kind"
-        j=$i
-        while [ $j -lt ${#lines[@]} ]; do
-          printf '%s\n' "${lines[$j]}" >>"$queue"
-          j=$((j + 1))
-        done
-        break
+        retry_lines+=("$line")
+        continue
       fi
       ls_state=$(printf '%s' "$laneinfo" | jq -r '.labels.lane_state // empty' 2>/dev/null || true)
       ls_report=$(printf '%s' "$laneinfo" | jq -r '.labels.lane_report // empty' 2>/dev/null || true)
@@ -439,30 +442,30 @@ while :; do
       if { [ "$kind" = "escalation" ] && [ "$ls_state" != "escalated" ]; } || [ "$ls_report" != "$report" ]; then
         # Stale: the coordinator already answered, or the lane moved on.
         log "dropped stale $kind on $lane"
-        i=$((i + 1))
         continue
       fi
     fi
-    sendrc=0
-    senderr=$(HC_TERMINAL_ID="$lane" hc send "$coord" -- "$msg" 2>&1 >/dev/null) || sendrc=$?
+    valid_lines+=("$line")
+    [ -n "$sender" ] || sender=$lane
+    batch_msg+="${batch_msg:+ | }$msg"
+  done
+
+  sendrc=0
+  if [ ${#valid_lines[@]} -gt 0 ]; then
+    senderr=$(HC_TERMINAL_ID="$sender" hc send "$coord" -- "$batch_msg" 2>&1 >/dev/null) || sendrc=$?
     if [ "$sendrc" -eq 0 ]; then
       sendfails=0
-      log "delivered: $msg"
-      i=$((i + 1))
+      log "delivered: $batch_msg"
     else
-      if [ "$sendrc" -ne 9 ]; then
-        sendfails=$((sendfails + 1))
-      fi
+      printf '%s\n' "${valid_lines[@]}" >>"$queue"
       log "send to $coord failed ($sendrc): $senderr"
-      # Put this line and every line not yet sent back on the queue.
-      j=$i
-      while [ $j -lt ${#lines[@]} ]; do
-        printf '%s\n' "${lines[$j]}" >>"$queue"
-        j=$((j + 1))
-      done
-      break
     fi
-  done
+  fi
+  [ ${#retry_lines[@]} -eq 0 ] || printf '%s\n' "${retry_lines[@]}" >>"$queue"
+  # A round counts once toward giving up, however many notices failed in it. A busy coordinator (9) does not count.
+  if [ ${#retry_lines[@]} -gt 0 ] || { [ "$sendrc" -ne 0 ] && [ "$sendrc" -ne 9 ]; }; then
+    sendfails=$((sendfails + 1))
+  fi
 
   rm -f "$sending"
   if [ $((sendfails * interval)) -ge 300 ]; then log "giving up after $sendfails failed sends"; exit 1; fi
