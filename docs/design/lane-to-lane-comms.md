@@ -1,5 +1,7 @@
 # Lane-to-Lane Communication Design
 
+> **Status:** Phases 1, 2 and 3 are implemented: the shared typed board, idle-only `dep-changed` push, and bounded 1-hop `fact-query`/`fact-reply` (5m TTL, at most 1 query + 1 reply per `(from, to, ref)`, with a `state/timed-out/` marker so an unanswered delivered query escalates once to the coordinator).
+
 ## 1. Problem
 
 The user wants two properties to hold at once:
@@ -107,9 +109,9 @@ Adopt **Option D**, implemented incrementally starting with the passive shared b
 - **Phase 2 — Selective Idle-Only Push (`dep-changed --to <lane>`):**
   - Validate `--to` against `lanes-of.sh`; extend `lanes-deliver.sh` (app) and `lanes-watch.sh` (TUI) to drain queued peer notices only when target is `idle`/`done`, coalesce per target, drop expired/superseded entries, wrap in `[peer-data ...]`, and escalate to coordinator only on expiry/budget failure.
   - **Check:** Fake-CLI tests for both `hc` and `herdr` verify busy/blocked deferral, expiry drop, superseding, cross-coordinator rejection, 0 coordinator wakes on normal delivery, and 1 escalation on expiry.
-- **Phase 3 — Bounded `fact-query` / `fact-reply` (conditional):**
-  - Trigger only if real sessions log >=5 coordinator relays of pure read-only factual lookups between sibling lanes. Add 1-hop `fact-query`/`fact-reply` with 5m TTL and timeout escalation.
-  - **Check:** Tests verify second follow-up is rejected (no loops), unanswered query escalates after TTL, and `lane-protocol.md` boundary audit shows zero permission-laundering paths.
+- **Phase 3 — Bounded `fact-query` / `fact-reply` (implemented):**
+  - Added to `lane.sh post` with at most 1 query + 1 reply per `(from, to, ref)`, 5m TTL, idle-only delivery in the `[peer-data ...]` envelope, and a single timeout escalation to the coordinator for an unanswered query (delivered or not, tracked via `state/timed-out/` and `state/expired/`).
+  - **Check:** Tests verify second follow-up is rejected (no loops), unanswered query escalates once after TTL, and `lane-protocol.md` boundary audit shows zero permission-laundering paths.
 
 ## 8. Risks and Mitigations
 
