@@ -777,7 +777,13 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     fi
     cwd=$workdir
     [ -n "$cwd" ] || cwd=$PWD
+    is_opencode_launch() { [ "$agent" = opencode ] || [[ $template == *'{occonfig}'* ]]; }
     hc_argv=(--bg --json --name "$name" --cwd "$cwd" --parent "$HC_TERMINAL_ID" --outlive-parent)
+    # Ordinary spawns are not coordinated by the caller, and OpenCode (including custom {occonfig} templates)
+    # emits transient OSC 7501 blocked(permission) reports under --auto; lane.sh still delivers via hc send.
+    if [ -z "$lane" ] || is_opencode_launch; then
+      hc_argv+=(--no-notify)
+    fi
     hc_argv+=(--label "herdr.space=$space" --label "herdr.tab=$tab")
     if [ -n "$lane" ]; then
       hc_argv+=(--label "lane_of=$HC_TERMINAL_ID" --label "lane_mode=$lane" --label "lane_state=working" --label "lane_report=start-$goal_id"
@@ -794,6 +800,18 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
 
     wait_for_hc_agent "$term"
     if [ -n "$goal_target" ]; then
+      # OpenCode's --auto emits brief OSC 7501 blocked(permission) flickers on auto-accepted tool calls;
+      # re-check once after a short pause so a transient flicker is not mistaken for a real dialog.
+      if [ "${status#* }" = blocked ] && is_opencode_launch; then
+        sleep "${HERDR_SPAWN_BLOCKED_RECHECK:-0.5}"
+        recheck_json=$(hc get "$term" --json 2>/dev/null) || recheck_json=
+        if [ -n "$recheck_json" ]; then
+          recheck_status=$(jq -r --arg want "$want_app" \
+            'select(.status.app and ($want == "" or (.status.app | ascii_downcase) == $want)) | "\(.status.app) \(.status.state)"' \
+            <<<"$recheck_json" 2>/dev/null) || recheck_status=
+          [ -z "$recheck_status" ] || status=$recheck_status
+        fi
+      fi
       # An agent waiting on a dialog has not taken its goal; only the user can answer it.
       startup=ready
       [ "${status#* }" != blocked ] || startup=blocked
