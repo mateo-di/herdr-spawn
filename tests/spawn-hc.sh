@@ -494,7 +494,7 @@ jq -n --arg path "$cache/9.9.9" \
 err="$tmp/err"
 out=$(bash "$cache_dir/skills/herdr-spawn/scripts/spawn.sh" claude stale-old "$tmp/prompt" 2>"$err")
 [[ $out == 't-child stale-old test-agent idle' ]]
-grep -Fq 'warning: running herdr-spawn' "$err"
+grep -Fq 'warning: running herdr-spawn 1.0.0 ' "$err"
 grep -Fq 'but 9.9.9 is installed' "$err"
 grep -Fq 'start a new session' "$err"
 printf '%s\n' 'PASS: an older copy warns when a newer plugin is installed'
