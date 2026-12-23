@@ -374,7 +374,7 @@ test('lane-stop-check reminds again for a new report and after the reminder ages
   assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
 });
 
-test('lane-stop-check does not remind about a done lane while its report is queued, its agent is blocked, or reminders are off', async t => {
+test('lane-stop-check does not remind about a done lane while its report is queued, its agent is blocked, or reminders are off, but does while its agent still works', async t => {
   const f = await fixture(t);
   const base = { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done l1' };
   const setLane = (agent_status, extra) => f.setDb({ pane: {}, agents: [

@@ -386,14 +386,12 @@ close_info() { # <lane> <owner>
 # owner's or not finished; --force skips only the finished checks, for its children too. Never dies, so one refusal
 # does not stop the others.
 close_lane() { # <lane> <owner> [<addresses of the sessions being closed above it>]
-  local lane=$1 owner=$2 above="${3:- }" rec at shown verdict subs sub rc=0 tries=${HERDR_SPAWN_CLOSE_WAIT:-30} surface=tui
-  [[ $tries =~ ^[0-9]{1,3}$ ]] || tries=30
+  local lane=$1 owner=$2 above="${3:- }" rec at shown verdict subs sub rc=0 surface=tui
   while :; do
     rec=$(close_info "$lane" "$owner") || { echo "lane.sh: no live lane or session $lane" >&2; return 1; }
     read -r at shown verdict < <(jq -r '"\(.at) \(.shown) \(.verdict)"' <<<"$rec")
     # A lane declares done in mid-turn, so give that turn a moment to end.
-    [ "$force" = 0 ] && [ "$verdict" = working ] && [ "$tries" -gt 0 ] || break
-    tries=$((tries - 1))
+    [ "$force" = 0 ] && [ "$verdict" = working ] && [ "$SECONDS" -lt "$wait_until" ] || break
     sleep 1
   done
   case $verdict in
@@ -430,6 +428,10 @@ if [ "$cmd" = close ]; then
   if [ "$app" = 1 ]; then owner=$HC_TERMINAL_ID; else owner=${HERDR_PANE_ID:?lane.sh close needs HERDR_PANE_ID, the coordinator pane}; fi
   closed_log=$statedir/closed.jsonl
   failed=0
+  # One wait for the whole command: a wait per lane could add up past the caller's tool timeout.
+  wait_s=${HERDR_SPAWN_CLOSE_WAIT:-30}
+  [[ $wait_s =~ ^[0-9]{1,3}$ ]] || wait_s=30
+  wait_until=$((SECONDS + 10#$wait_s))
   for arg; do close_lane "$arg" "$owner" || failed=1; done
   [ "$failed" = 1 ] || echo "To reopen a conversation, see $closed_log"
   exit "$failed"

@@ -180,11 +180,26 @@ test('lane.sh close waits for a done lane whose agent goes from working to idle'
   const f = await fixture(t, { terminals: [
     term('t1', 'l1', tk('coord', 'unit', 'done', '/tmp/r1.md', 'done l1')),
   ]});
-  const r = await f.invoke(['close', 'l1'], { CLOSE_STATUS_FIRST: 't1', CLOSE_STATUS_FIRST_FILE: join(f.root, 'status-first') });
+  const r = await f.invoke(['close', 'l1'], {
+    CLOSE_STATUS_FIRST: 't1', CLOSE_STATUS_FIRST_FILE: join(f.root, 'status-first'), HERDR_SPAWN_CLOSE_WAIT: 'abc',
+  });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(await f.killCalls(), ['kill t1']);
   assert.deepEqual(await f.rmCalls(), ['rm t1']);
   assert.equal((await f.readClosed()).length, 1);
+});
+
+test('lane.sh close waits once for all its lanes, not once per lane', async t => {
+  const working = { app: 'opencode', state: 'working' };
+  const f = await fixture(t, { terminals: ['1', '2', '3'].map(n =>
+    term(`t${n}`, `l${n}`, tk('coord', 'unit', 'done', `r${n}`), working)) });
+  const start = Date.now();
+  const r = await f.invoke(['close', 'l1', 'l2', 'l3'], { HERDR_SPAWN_CLOSE_WAIT: '4' });
+  const took = Date.now() - start;
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.stderr.match(/is still working/g).length, 3);
+  assert.ok(took >= 3000 && took < 9000, `took ${took} ms`);
+  assert.deepEqual(await f.killCalls(), []);
 });
 
 test('lane.sh close --force closes a working lane but never a lane of another coordinator', async t => {
