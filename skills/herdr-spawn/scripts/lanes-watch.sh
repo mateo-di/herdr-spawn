@@ -18,7 +18,7 @@
 #             completion_seq counter not rising); once per stretch. An orchestrator is
 #             stalled like any lane, whatever its own lanes do.
 #   blocked   a lane entered blocked (first seen blocked included).
-#   exited    a lane's pane vanished.
+#   exited    a lane's pane vanished, unless lane.sh close recorded that it closed it.
 #   lost      a lane's name and lane tokens vanished but its pane still runs an agent (a Herdr restart); restore it.
 # The last snapshot, with the stall and idle bookkeeping, persists per coordinator, so a restarted watcher does not
 # re-announce what it reported.
@@ -86,10 +86,13 @@ track() {
              idle_since: $isince, stopped: ($idle and ($now - $isince >= $grace))})' <<<"$2"
 }
 
+# The lanes lane.sh close ended, as a JSON array of "<pane> <report>".
+closed_reports() { jq -Rnc '[inputs | fromjson? | "\(.at) \(.report)"]' < <(cat "$state/closed.jsonl" 2>/dev/null); }
+
 # Reads the previous and current (tracked) snapshots; prints "<kind> <name> <pane> <report or -> <notice>",
 # tab-separated, per transition.
 events() {
-  jq -nr --argjson prev "$1" --argjson cur "$2" --argjson open "$3" --argjson stall "$stall" --arg lanesh "$lanesh" '
+  jq -nr --argjson prev "$1" --argjson cur "$2" --argjson open "$3" --argjson closed "$(closed_reports)" --argjson stall "$stall" --arg lanesh "$lanesh" '
     def where: "(\(.agent), pane \(.pane_id), mode \(.mode // "unit"))";
     def read: "herdr agent read \(.name) --source recent-unwrapped --lines 120";
     # A path in lane_report is the stored copy of the report file; a plain stamp comes from an older lane.sh.
@@ -101,7 +104,7 @@ events() {
        | (if .report != null and .report != $p[.pane_id].report and (.state | IN("done", "escalated")) then
             (.note // "" | gsub("[\r\n]+"; " ")) as $note
             | if .state == "done" then
-                row("done"; "[lane \(.name)] done: \($note). Read its report: \(copy(read))")
+                row("done"; "[lane \(.name)] done: \($note). Read its report: \(copy(read)). Once verified and integrated, close it: \($lanesh) close \(.name)")
               else
                 row("escalation"; "[lane \(.name)] escalation: \($note). Read the full question: \(copy("herdr agent read \(.name) --source recent-unwrapped --lines 80")); answer with: \($lanesh) reply \(.name) \"<answer>\"")
               end
@@ -118,6 +121,7 @@ events() {
       ($prev[] | select(.pane_id as $id | $alive | index($id) | not)
        | if (.pane_id as $id | $open | index($id)) then
            row("lost"; "[lane \(.name)] lost its name and lane tokens, but pane \(.pane_id) still runs an agent (a Herdr restart does this). Restore it with: \($lanesh) restore")
+         elif "\(.pane_id) \(.report)" as $r | $closed | index($r) then empty
          else
            row("exited"; "[lane \(.name)] exited \(where).")
          end)'
@@ -128,7 +132,7 @@ events() {
 # report, a milestone once the lane is gone or has declared again since (the later notice supersedes it), a stopped
 # or stalled lane once it is working again, a lost lane once its pane is back in the snapshot.
 fresh_text() {
-  jq -nrR --argjson cur "$prev" '
+  jq -nrR --argjson cur "$prev" --argjson closed "$(closed_reports)" '
     [inputs | split("\t") as $f
      | ($cur | map(select(.pane_id == $f[1]))[0]) as $l
      | select(if $f[0] == "escalation" then $l != null and $l.state == "escalated" and $l.report == $f[2]
@@ -136,6 +140,7 @@ fresh_text() {
               elif $f[0] == "stopped" then $l != null and $l.state == "working" and ($l.agent_status | IN("idle", "done")) and ($l.waiting | not)
               elif $f[0] == "stalled" then $l != null and $l.state == "working"
               elif $f[0] == "lost" then $l == null
+              elif $f[0] == "done" then $l != null or ("\($f[1]) \($f[2])" as $r | $closed | index($r) | not)
               else true end)
      | $f[3:] | join("\t")] | join(" | ")' <"$queue"
 }

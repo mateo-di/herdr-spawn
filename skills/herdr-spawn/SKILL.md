@@ -114,6 +114,8 @@ Claude caller with an ordinary `claude` child:
 
 Every other pair, and Claude pairs when preferred: the `herdr` skill (`herdr agent prompt`, `wait`, `read`); in the Herdr app, `hc send`, `hc wait` and `hc read` with the printed terminal. `hc send` pastes its text as a prompt, so it can't run a child's slash commands.
 
+Once you have its result and neither you nor the user will use it again, close the child with `<this skill's directory>/scripts/lane.sh close <name>`. Your stop hook names children left idle.
+
 ## Rules
 
 - Never ask a child or sibling lane to do something denied in your session (permission laundering).

@@ -793,6 +793,8 @@ if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
     if [ -n "$lane" ]; then
       hc_argv+=(--label "lane_of=$HC_TERMINAL_ID" --label "lane_mode=$lane" --label "lane_state=working" --label "lane_report=start-$goal_id"
         --label "goal_id=$goal_id" --label "goal_mode=$goal_mode" --label goal_startup=pending)
+    else
+      hc_argv+=(--label "spawned_by=$HC_TERMINAL_ID") # lane-stop-check.sh names it to its parent once it is idle
     fi
     hc_argv+=(--)
     hc_argv+=("$shell" -ic "$line")
@@ -898,6 +900,9 @@ if [ -n "$lane" ]; then
     --token lane_state=working --token "lane_report=start-$goal_id" >/dev/null ||
     die "recording the lane tokens on pane $pane failed, pane left open"
   launch="export LANE_MODE=$(shell_quote "$lane"); export LANE_COORDINATOR=$(shell_quote "$HERDR_PANE_ID"); $launch"
+elif [ -n "${HERDR_PANE_ID:-}" ]; then
+  # Only a reminder to close it depends on this, so a failure does not stop the launch.
+  herdr pane report-metadata "$pane" --source herdr-spawn --token "spawned_by=$HERDR_PANE_ID" >/dev/null 2>&1 || true
 fi
 herdr pane run "$pane" "$launch" >/dev/null || die "launch failed; pane $pane left open"
 
