@@ -28,17 +28,17 @@ function loadDb() {
   return JSON.parse(fs.readFileSync(dbPath, 'utf8'));
 }
 const args = process.argv.slice(2);
+// Log the call only after reading the state it answers from, so a test that saw the call can change the state.
+const db = loadDb();
 fs.appendFileSync(argsPath, JSON.stringify({ hcId: process.env.HC_TERMINAL_ID || '', args }) + '\\n');
 
 if (args[0] === 'ls' && args[1] === '--json') {
-  const db = loadDb();
   const terminals = Object.values(db.terminals || {}).map(t => ({ address: t.address, parent: t.parent }));
   process.stdout.write(JSON.stringify({ terminals }));
   process.exit(0);
 }
 
 if (args[0] === 'get' && args[2] === '--json') {
-  const db = loadDb();
   const key = args[1];
   const t = Object.values(db.terminals || {}).find(x => x.address === key || x.name === key);
   if (!t || t.exit3) process.exit(3);
@@ -53,7 +53,6 @@ if (args[0] === 'get' && args[2] === '--json') {
 }
 
 if (args[0] === 'send') {
-  const db = loadDb();
   const idx = args.indexOf('--');
   const target = args[1];
   const flags = args.slice(2, idx);
@@ -810,6 +809,9 @@ test('deliverer and watcher supersede concurrent duplicates and hc send exit 9 f
   assert.equal(r9.status, 0, r9.stderr);
   assert.match(r9.stdout, /lane-b is busy, queued for idle delivery/);
   assert.equal(readJsonLines(app.sendsPath).length, 0);
+  // The deliverer's own blocked send ends its first round; changing state earlier races the events it already read.
+  const deliverLog = join(app.boardDir, 'tCoord', 'deliver-tB.log');
+  await waitUntil(() => existsSync(deliverLog) && readFileSync(deliverLog, 'utf8').includes('peer send to tB failed (9)'));
 
   // Inject a newer event directly (simulating a concurrent write before supersede marker) and allow send
   const now = Math.floor(Date.now() / 1000);
@@ -858,7 +860,8 @@ test('deliverer and watcher supersede concurrent duplicates and hc send exit 9 f
   assert.match(prompts[0].text, /new dup/);
   assert.doesNotMatch(prompts[0].text, /old dup/);
   assert.ok(existsSync(join(tBoard, 'state', 'superseded', `${now}-1-1`)));
-  assert.ok(existsSync(join(tBoard, 'state', 'delivered', `${now + 1}-2-2`)));
+  // The watcher marks an event delivered only after its prompt went out.
+  await waitUntil(() => existsSync(join(tBoard, 'state', 'delivered', `${now + 1}-2-2`)));
 });
 
 test('summary expired counts, wall-clock --unread exclusion, and malformed event ID rejection', async t => {
@@ -1173,23 +1176,31 @@ test('target with lane_state=done is rejected on --to and escalates instead of r
 });
 
 test('App direct-send defers to an already-running --peer deliverer to prevent duplicate/out-of-order sends', async t => {
-  const { root, boardDir, detail, laneEnv, setDb, sendsPath } = await setupApp(t);
+  const { root, boardDir, detail, laneEnv, setDb, sendsPath, argsPath } = await setupApp(t);
   await setDb(db => { db.terminals.tB.status = { state: 'working' }; });
   const envA = laneEnv('tA', 'tCoord', { HERDR_SPAWN_WATCH_INTERVAL: '2' });
 
   // Post event 1 while tB is working -> starts detached --peer deliverer (acquires deliver-tB.lock)
+  const getsOfB = () => readJsonLines(argsPath).filter(({ args }) => args[0] === 'get' && args[1] === 'tB').length;
   const r1 = spawnSync('bash', [laneSh, 'post', 'dep-changed', '--ref', 'seq-1', '--to', 'lane-b', 'first ordered', detail], { env: envA, encoding: 'utf8' });
   assert.equal(r1.status, 0, r1.stderr);
   assert.match(r1.stdout, /queued for idle delivery/);
 
   // Wait until the --peer deliverer holds the lock with a live PID
-  await waitUntil(() => existsSync(join(boardDir, 'tCoord', 'deliver-tB.lock', 'pid')));
+  const pidFile = join(boardDir, 'tCoord', 'deliver-tB.lock', 'pid');
+  await waitUntil(() => existsSync(pidFile));
+  // and has seen tB working, or it would deliver event 1 and exit before event 2 is posted.
+  const getsBefore = getsOfB();
+  await waitUntil(() => getsOfB() > getsBefore);
 
-  // Switch tB to idle while the --peer deliverer is sleeping between polls, then post event 2
+  // Switch tB to idle and post event 2 with the deliverer paused: a post can outlast its poll interval on a busy machine
+  const delivererPid = Number(readFileSync(pidFile, 'utf8'));
+  process.kill(delivererPid, 'SIGSTOP');
   await setDb(db => { db.terminals.tB.status = { state: 'idle' }; });
   const d2 = join(root, 'seq2.md');
   await writeFile(d2, 'second ordered payload\n');
   const r2 = spawnSync('bash', [laneSh, 'post', 'dep-changed', '--ref', 'seq-2', '--to', 'lane-b', 'second ordered', d2], { env: envA, encoding: 'utf8' });
+  process.kill(delivererPid, 'SIGCONT');
   assert.equal(r2.status, 0, r2.stderr);
   assert.match(r2.stdout, /queued for idle delivery/, 'must defer to running --peer deliverer instead of direct send');
 
