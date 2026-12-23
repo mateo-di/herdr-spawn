@@ -197,6 +197,7 @@ test('lane-stop continues a working TUI lane with strict Stop JSON', async t => 
   assert.deepEqual(Object.keys(out), ['decision', 'reason']);
   assert.equal(out.decision, 'continue');
   assert.match(out.reason, /^You are a lane and have not reported yet\./);
+  assert.match(out.reason, /outside your terminal sandbox/);
 });
 
 test('lane-stop lets a working lane stop while background work is pending (fullyIdle false)', async t => {
