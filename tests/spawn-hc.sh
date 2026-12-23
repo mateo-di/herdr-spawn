@@ -57,7 +57,8 @@ set -eu
 app=$1
 shift
 jq -cn --arg app "$app" --arg via "${TEST_VIA:-}" --arg session_name "${HERDR_SPAWN_SESSION_NAME:-}" \
-  --arg config "${OPENCODE_CONFIG:-}" '{$app, argv: $ARGS.positional, $via, $session_name, $config}' \
+  --arg config "${OPENCODE_CONFIG:-}" --arg inline "${OPENCODE_CONFIG_CONTENT:-}" \
+  '{$app, argv: $ARGS.positional, $via, $session_name, $config, $inline}' \
   --args -- "$@" >>"$TEST_CALLS"
 # A naming step must run before the startup mark, or its process could pass for the child.
 case "$app:${1:-}:${2:-}" in
@@ -102,7 +103,7 @@ case "$app:${1:-}" in
 esac
 exit "${TEST_TUI_EXIT:-0}"
 SH
-for agent in claude codex opencode omp; do
+for agent in claude codex opencode omp agy; do
   printf '#!/usr/bin/env bash\nexec test-agent %s "$@"\n' "$agent" >"$tmp/bin/$agent"
 done
 # The Codex helper only; codex-lane.test.mjs covers the real one.
@@ -393,7 +394,7 @@ hc_has_no_notify
 jq -es '.[-1].argv == ["--auto", "--standalone", "--session", "ses_abc123", "--prompt", "Test brief"]' \
   "$TEST_CALLS" >/dev/null
 routed_config=$(find "$XDG_STATE_HOME/herdr-spawn" -path '*/oc.*/opencode.json')
-jq -e '. == {model: "openai/gpt-6.2-sol"}' "$routed_config" >/dev/null
+jq -e '. == {model: "openai/gpt-6.2-sol", agent: {build: {model: "openai/gpt-6.2-sol"}}}' "$routed_config" >/dev/null
 printf '%s\n' 'PASS: an ordinary routed OpenCode launch uses a private server, --no-notify, and no lane plugin'
 
 : >"$TEST_ARGS"
@@ -1068,6 +1069,89 @@ check_omp() {
 }
 check_omp
 printf '%s\n' 'PASS: oh-my-pi receives the name and the naming extension, with model routing and lane goals unchanged'
+
+# Built-in agy: ordinary launches strip {modelarg} when unrouted, lanes run with a managed goal, and tiers route.
+# shellcheck disable=SC2016 # jq variables.
+check_agy() {
+  run_spawn agy agy-plain "$prompt"
+  calls 'map([.app, .argv]) == [["agy", ["--no-server", "-i", $brief]]]'
+  hc_has_no_notify
+  run_spawn --model default agy agy-default "$prompt"
+  calls 'map([.app, .argv]) == [["agy", ["--no-server", "-i", $brief]]]'
+  run_spawn --task mechanical agy agy-small "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "gemini-4-hydrogen-medium", "-i", $brief]]'
+  run_spawn --task simple agy agy-standard "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "gemini-4-hydrogen-high", "-i", $brief]]'
+  run_spawn --task complex agy agy-strong "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "gemini-4-neon-high", "-i", $brief]]'
+  run_spawn --task exceptional agy agy-frontier "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "gemini-4-neon-xhigh", "-i", $brief]]'
+  run_spawn --model custom/agy-model agy agy-explicit "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "custom/agy-model", "-i", $brief]]'
+
+  : >"$TEST_ARGS"
+  run_spawn "${lane[@]}" agy agy-lane "$prompt"
+  if hc_has_no_notify; then exit 1; fi
+  grep -Fxq 'goal_mode=managed' "$TEST_ARGS"
+  grep -Fq 'export LANE_MODE=unit; export LANE_COORDINATOR=t-parent;' "$TEST_ARGS"
+  jq -e '.goal_mode == "managed" and .agent == "agy" and .lane_mode == "unit"
+    and .task_class == "simple" and .model == "gemini-4-hydrogen-high"' "$(goal_dir)/goal.json" >/dev/null
+  calls --rawfile composed "$(goal_dir)/brief.md" '
+    map([.app, .argv]) == [["agy", ["--no-server", "--model", "gemini-4-hydrogen-high", "-i", ($composed | sub("\n+$"; ""))]]]'
+
+  for mode in driver orchestrator; do
+    run_spawn --tab "$tmp/work tree" --lane "$mode" --goal "$goal" agy "agy-$mode" "$prompt"
+    if hc_has_no_notify; then exit 1; fi
+    grep -Fxq "lane_mode=$mode" "$TEST_ARGS"
+    grep -Fxq 'goal_mode=managed' "$TEST_ARGS"
+    calls --rawfile composed "$(goal_dir)/brief.md" '
+      map([.app, .argv]) == [["agy", ["--no-server", "--model", "gemini-4-neon-high", "-i", ($composed | sub("\n+$"; ""))]]]'
+  done
+
+  printf '%s\n' 'model:agy:standard gemini-override/flash-big' >"$tmp/agy.conf"
+  HERDR_SPAWN_CONFIG="$tmp/agy.conf" run_spawn "${lane[@]}" agy agy-override "$prompt"
+  calls --rawfile composed "$(goal_dir)/brief.md" '
+    map([.app, .argv]) == [["agy", ["--no-server", "--model", "gemini-override/flash-big", "-i", ($composed | sub("\n+$"; ""))]]]'
+  HERDR_SPAWN_CONFIG="$tmp/agy.conf" run_spawn --task complex agy agy-override-default "$prompt"
+  calls 'map(.argv) == [["--no-server", "--model", "gemini-4-neon-high", "-i", $brief]]'
+}
+check_agy
+printf '%s\n' 'PASS: built-in agy launches route model tiers and lane:agy runs a managed lane goal with notifications'
+
+# Routed OpenCode sets both .model and .agent.build.model in the inline config and the {occonfig} file.
+# shellcheck disable=SC2016 # jq variables.
+check_opencode_routing() {
+  local plugin="file://$root/adapters/opencode/herdr-lanes"
+  OPENCODE_CONFIG_CONTENT='{"theme":"dark","agent":{"build":{"temperature":0.2,"model":"stale/model"},"plan":{"model":"keep/model"}}}' \
+    run_spawn --task simple opencode oc-inline "$prompt"
+  jq -es --arg model 'openai/gpt-6.1-terra' '
+    map(.inline | fromjson) as $configs
+    | length == 2
+      and all($configs[]; .model == $model and .agent.build.model == $model
+        and .agent.build.temperature == 0.2 and .agent.plan.model == "keep/model" and .theme == "dark")
+  ' "$TEST_CALLS" >/dev/null
+  OPENCODE_CONFIG_CONTENT='{"agent":"not-an-object","plugins":["file:///keep"]}' \
+    run_spawn --task complex opencode oc-inline-reset "$prompt"
+  jq -es --arg model 'openai/gpt-6.2-sol' '
+    map(.inline | fromjson)
+    | length == 2
+      and all(.[]; .model == $model and .agent == {build: {model: $model}} and .plugins == ["file:///keep"])
+  ' "$TEST_CALLS" >/dev/null
+  OPENCODE_CONFIG_CONTENT='{"agent":{"build":{"model":"stale"}},"plugins":["file:///keep"]}' \
+    run_spawn "${lane[@]}" --task simple opencode oc-inline-lane "$prompt"
+  jq -es --arg plugin "$plugin" --arg model 'openai/gpt-6.1-terra' '
+    map(.inline | fromjson)
+    | length == 2
+      and all(.[]; .model == $model and .agent.build.model == $model and .plugins == ["file:///keep", $plugin])
+  ' "$TEST_CALLS" >/dev/null
+  jq -e --arg plugin "$plugin" --arg model 'openai/gpt-6.1-terra' '
+    .model == $model and .agent.build.model == $model and .plugins == [$plugin]' "$(goal_dir)/opencode.json" >/dev/null
+  run_spawn --task simple opencode oc-file "$prompt"
+  jq -e '.model == "openai/gpt-6.1-terra" and .agent == {build: {model: "openai/gpt-6.1-terra"}}' \
+    "$(jq -rs '.[0].config' "$TEST_CALLS")" >/dev/null
+}
+check_opencode_routing
+printf '%s\n' 'PASS: routed OpenCode sets .model and .agent.build.model in inline and file configs while keeping other keys'
 
 # A lane's native session name starts with lane-, once; the name Herdr knows it by stays as given.
 herdr_name() { sed -n '/^--name$/{n;p;}' "$TEST_ARGS"; }

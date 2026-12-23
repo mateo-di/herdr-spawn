@@ -1,6 +1,6 @@
 # herdr-spawn
 
-A skill that lets a coding agent spawn another agent session (`claude`, `codex`, `opencode`, `omp` or any CLI you name) in a sibling [Herdr](https://herdr.dev) pane with an initial prompt, keep the tab an even grid, and coordinate with the child afterwards. The caller can be Claude Code, Codex, OpenCode or oh-my-pi. It ships as a Claude Code plugin and as a plain skill folder.
+A skill that lets a coding agent spawn another agent session (`claude`, `codex`, `opencode`, `omp`, `agy` or any CLI you name) in a sibling [Herdr](https://herdr.dev) pane with an initial prompt, keep the tab an even grid, and coordinate with the child afterwards. The caller can be Claude Code, Codex, OpenCode, oh-my-pi or Antigravity (`agy`). It ships as a Claude Code plugin and as a plain skill folder.
 
 An Opus coordinator in the Herdr app runs two tickets as driver lanes, each in its own tab and worktree. Each lane hands the code to a Sonnet worker and reports done to the coordinator, which checks the work:
 
@@ -30,7 +30,7 @@ claude plugin install herdr-spawn@herdr-spawn
 
 A Claude Code session started before a plugin update keeps the skill it loaded until it is restarted, so restart open sessions after updating. `spawn.sh` warns on stderr when it runs from a copy other than the one `installed_plugins.json` records, but only versions that contain that check can warn, so the restart is still needed.
 
-Codex, OpenCode and oh-my-pi read the skill from a clone. One clone serves all three: clone once, then run the other two commands of each harness you use.
+Codex, OpenCode, oh-my-pi and Antigravity (`agy`) read the skill from a clone. One clone serves all four: clone once, then run the other commands of each harness you use.
 
 Codex:
 
@@ -50,7 +50,7 @@ mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.config/opencode/skills/herdr-spawn
 ```
 
-For the optional OpenCode V2 indicator (a role badge and coordinator title prefix), OpenCode lanes load it automatically from `adapters/opencode/herdr-lanes` through its `tui.tsx`. A coordinator that does not need the server plugin can add `adapters/opencode/herdr-identity`'s absolute directory to `plugins` in `cli.json` for the indicator alone; list `adapters/opencode/herdr-lanes` in `opencode.json` and start with `opencode --standalone` for stop checks and the indicator together. Ordinary OpenCode launches are unchanged.
+For the optional OpenCode V2 indicator (a role badge and coordinator title prefix), OpenCode lanes load it automatically from `adapters/opencode/herdr-lanes` through its `tui.tsx`. A coordinator that does not need the server plugin can add `adapters/opencode/herdr-identity`'s absolute directory to `plugins` in `cli.json` for the indicator alone; list `adapters/opencode/herdr-lanes` in `opencode.json` and start with `opencode --standalone` for the indicator, stop checks, `session.compacted` rule re-injection (coordinators and orchestrators), and the `question` dialog guard together. Ordinary OpenCode launches are unchanged.
 
 oh-my-pi:
 
@@ -59,6 +59,17 @@ git clone https://github.com/mateo-di/herdr-spawn
 mkdir -p ~/.omp/agent/skills
 ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.omp/agent/skills/herdr-spawn
 ```
+
+Antigravity (`agy`):
+
+```bash
+git clone https://github.com/mateo-di/herdr-spawn
+mkdir -p ~/.gemini/config/plugins ~/.gemini/config/skills
+ln -s "$PWD/herdr-spawn/adapters/agy" ~/.gemini/config/plugins/herdr-spawn
+ln -s "$PWD/herdr-spawn/skills/herdr-spawn" ~/.gemini/config/skills/herdr-spawn
+```
+
+The `adapters/agy` plugin holds both lanes and coordinators (stop checks, rules after compaction, and the `ask_question` dialog guard) without a per-lane template entry.
 
 ## Usage
 
@@ -96,9 +107,9 @@ A custom template of any agent gets a color too when it starts with `claude `, t
 A session can be declared a coordinator before its first lane, or automatically on its first lane (`--lane` or `--subtask-of`; ordinary spawns declare nothing):
 
 - In Claude Code with the plugin and mods on: type `/coordinator` (runs when idle with no LLM turn).
-- From the session itself (when asked in natural language) or in Codex, OpenCode and oh-my-pi: run `scripts/lane.sh coordinator`.
+- From the session itself (when asked in natural language) or in Codex, OpenCode, oh-my-pi and Antigravity (`agy`): run `scripts/lane.sh coordinator`.
 
-Declaring a coordinator marks its Herdr terminal (`hc label <terminal> lane_role=coordinator`) or pane (`herdr pane report-metadata <pane> --source herdr-spawn-role --token lane_role=coordinator`), so other sessions and tools can read the marker, and prints a short form of the coordinator rules derived directly from `skills/herdr-spawn/SKILL.md` and `skills/herdr-spawn/lanes.md` (`lane.sh coordinator --rules`). In Claude Code, `/coordinator` injects those rules into the session's context immediately, and a `SessionStart` (`compact|resume`) hook (`hooks/coordinator-context.sh`) re-injects them after compaction or resume (and refreshes `lane_role=coordinator` on resume) for any declared coordinator session. The same hook gives an orchestrator lane (`LANE_MODE=orchestrator`) those rules plus a short orchestrator reminder, without declaring it a coordinator, renaming it or recoloring it.
+Declaring a coordinator marks its Herdr terminal (`hc label <terminal> lane_role=coordinator`) or pane (`herdr pane report-metadata <pane> --source herdr-spawn-role --token lane_role=coordinator`), so other sessions and tools can read the marker, and prints a short form of the coordinator rules derived directly from `skills/herdr-spawn/SKILL.md` and `skills/herdr-spawn/lanes.md` (`lane.sh coordinator --rules`). In Claude Code, `/coordinator` injects those rules into the session's context immediately, and a `SessionStart` (`compact|resume`) hook (`hooks/coordinator-context.sh`) re-injects them after compaction or resume (and refreshes `lane_role=coordinator` on resume) for any declared coordinator session. Antigravity's `adapters/agy` plugin (`SessionStart`/`PreInvocation` via `coordinator-context.sh`) and OpenCode's `adapters/opencode/herdr-lanes` (`session.compacted`/`context`) re-inject them after compaction for declared coordinators and orchestrator lanes. These hooks also give an orchestrator lane (`LANE_MODE=orchestrator`) the rules plus a short orchestrator reminder, without declaring it a coordinator, renaming it or recoloring it.
 
 In Claude Code, declaration also requests the session name `coord-<repo>`, after the main repository of the caller's directory (the directory's own name outside git), and a color: the one its transcript records if `/color` takes it, otherwise orange. Lane children avoid orange and the coordinator's color as described above. In OpenCode inside Herdr, with a valid `OPENCODE_SESSION_ID` (`ses_[A-Za-z0-9]+`) and no Claude session ID or `LANE_MODE`, declaration writes the identity request `{sessionId, name: "coord-<repo>", color: "orange", done: false}` for the optional TUI indicator. Other harnesses get the Herdr marker and rules only; only Claude Code has native `/rename` and `/color` applied for it.
 
@@ -152,7 +163,7 @@ Inspect a lane's original objective and current status with `scripts/lane.sh goa
 }
 ```
 
-Built-in OpenCode is `managed`; built-in Codex, Claude, and oh-my-pi are `native`; any overridden template is `custom`. `goal_status` follows lane state (`active`, `escalated`, `done`) and can also show `pending`, `failed`, or `blocked` during startup, before the lane explicitly reports. `blocked` means the lane's agent came up waiting on a dialog (such as a folder-trust prompt) that the user must answer in its terminal or pane; `spawn.sh` then prints its usual line, leaves the lane open and exits 3. Built-in Codex verifies native goal startup before `spawn.sh` succeeds. For a Claude lane (built-in or custom `lane:claude`), `lane.sh goal` verifies at read time that the lane's own transcript under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/` recorded the `goal_status` sentinel for its brief, reporting `verified` when it did and `unverified` otherwise. For oh-my-pi and other custom templates, `goal_verification` is `unverified`: `active` describes the lane lifecycle, not proof that the harness accepted a native goal.
+Built-in OpenCode and Antigravity (`agy`) are `managed`; built-in Codex, Claude, and oh-my-pi are `native`; any overridden template is `custom`. `goal_status` follows lane state (`active`, `escalated`, `done`) and can also show `pending`, `failed`, or `blocked` during startup, before the lane explicitly reports. `blocked` means the lane's agent came up waiting on a dialog (such as a folder-trust prompt) that the user must answer in its terminal or pane; `spawn.sh` then prints its usual line, leaves the lane open and exits 3. Built-in Codex verifies native goal startup before `spawn.sh` succeeds. For a Claude lane (built-in or custom `lane:claude`), `lane.sh goal` verifies at read time that the lane's own transcript under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/` recorded the `goal_status` sentinel for its brief, reporting `verified` when it did and `unverified` otherwise. For oh-my-pi and other custom templates, `goal_verification` is `unverified`: `active` describes the lane lifecycle, not proof that the harness accepted a native goal.
 
 A lane declares its state with `scripts/lane.sh`, which sets a `lane_state` pane token (`--lane` starts it at `working`):
 
@@ -180,10 +191,11 @@ Stop hooks enforce both roles. Each one calls `scripts/lane-stop-check.sh`, whic
 |---|---|---|---|
 | Claude Code | `hooks/hooks.json` (PreToolUse AskUserQuestion via `hooks/coordinator-ask.sh`, Stop, plus PostToolUse and TeammateIdle to track busy teammates) | with the plugin | with the plugin |
 | Codex | `hooks/lane-stop.sh` | add it as a Stop hook in `~/.codex/hooks.json` | same entry |
-| OpenCode | `adapters/opencode/herdr-lanes` | loaded by the lane template | add the directory's absolute path to `plugins` in your config |
+| OpenCode | `adapters/opencode/herdr-lanes` (stop checks, compaction rule re-injection, `question` dialog guard) | loaded by the lane template | add the directory's absolute path to `plugins` in your config |
 | oh-my-pi | `adapters/omp/herdr-lanes.ts` | loaded by the lane template | start it with `omp -e <path>` (it finds the check by its own path, so don't copy it) |
+| Antigravity (`agy`) | `adapters/agy` plugin (`Stop` via `lane-stop.sh`, `PreToolUse:ask_question` via `coordinator-ask.sh`, `SessionStart`/`PreInvocation` compaction-aware rule injection via `coordinator-context.sh`) | with the plugin | with the plugin |
 
-In Claude Code, `hooks/coordinator-ask.sh` denies AskUserQuestion while one of the coordinator's lanes is working or escalated, because an open dialog blocks every lane notice; the coordinator asks in plain text instead.
+In Claude Code, `hooks/coordinator-ask.sh` denies AskUserQuestion while one of the coordinator's lanes is working or escalated, because an open dialog blocks every lane notice; the coordinator asks in plain text instead. It also denies an orchestrator lane (`LANE_MODE=orchestrator`) immediately, telling it to use `lane.sh escalate` instead of asking the human directly. Antigravity's `coordinator-ask.sh` and OpenCode's `herdr-lanes` apply the same guards (`ask_question` / `question`).
 
 The Codex entry in `~/.codex/hooks.json`, with the path of your clone (merge it with any hooks already there):
 
@@ -219,6 +231,7 @@ Lanes and subtasks coordinate only through `lane.sh`. For ordinary children, a C
 | `codex` | `codex {prompt}`, or `codex resume` of the named thread with `{prompt}`; adds `--no-daemon` when the shell's `codex` is a plain executable |
 | `opencode` | `opencode --prompt {prompt}`, with `--session <id>` of the titled session |
 | `omp` | `HERDR_SPAWN_SESSION_NAME={name} omp --no-title -e {adapters}/omp/herdr-spawn.ts --config {adapters}/omp/herdr-spawn.yml {prompt}` |
+| `agy` | `agy --no-server {modelarg} -i {prompt}` |
 
 For root lanes and subtasks, the `lane:<agent>` template is used instead:
 
@@ -228,6 +241,7 @@ For root lanes and subtasks, the `lane:<agent>` template is used instead:
 | `lane:codex` | Built-in native goal adapter; resumes the saved thread with `--no-daemon` and `shell_environment_policy.inherit=all` so commands run with the child's `HERDR_*` or `HC_*` variables and `LANE_*` variables |
 | `lane:opencode` | `export OPENCODE_CONFIG={occonfig}; opencode --standalone --prompt {prompt}`, with `--session <id>` of the titled session |
 | `lane:omp` | `HERDR_SPAWN_SESSION_NAME={name} omp --no-title -e {adapters}/omp/herdr-spawn.ts --goal {goal} --append-system-prompt {promptfile} -e {adapters}/omp/herdr-lanes.ts` |
+| `lane:agy` | `agy --no-server {modelarg} -i {prompt}` (`goal_mode=managed`) |
 
 Override a default or add an agent in `${XDG_CONFIG_HOME:-~/.config}/herdr-spawn/agents.conf` (or the file named by `HERDR_SPAWN_CONFIG`). One entry per line, `<agent> <template>`; blank lines and full-line `#` comments are ignored. `{name}` becomes the child's name (in a `lane:` entry its session name, `lane-<name>` as [above](#session-names-and-colors), so use it only to name the session) and `{prompt}` becomes `"$(cat <prompt-file>)"`. Lane entries use the key `lane:<agent>` and also take `{promptfile}` (its absolute path), `{goal}`, `{slashgoal}` (`/goal <goal> (brief: <promptfile>)`), `{adapters}` (the repo's `adapters/` directory) and `{occonfig}` (an OpenCode config file that loads the lane plugin, written only when the template uses it); each is shell-quoted.
 
@@ -246,15 +260,15 @@ The line is typed into the pane's interactive shell with `herdr pane run`, which
 
 `--task <class>` selects a tier per launch. Root drivers and orchestrators default to `complex`; root units and subtasks default to `simple`. Ordinary launches without either routing flag keep their existing model. An explicit `--model <id>` wins over the task class; `--model default` opts out of routing and leaves model choice to the harness or custom launcher.
 
-| Class | Use | Tier | Claude Code | Codex |
-|---|---|---|---|---|
-| `mechanical` | Unambiguous, repeatable work | `small` | `haiku` | `gpt-6-luna` |
-| `simple` | Bounded work with clear tests | `standard` | `sonnet` | `gpt-6.1-terra` |
-| `complex` | Cross-cutting work or integration | `strong` | `opus` | `gpt-6.2-sol` |
-| `exceptional` | Especially difficult or high-stakes judgment | `frontier` | `fable` | `gpt-6.2-astra` |
-| `fact-check` | Independently verify claims and sources | `frontier` | `fable` | `gpt-6.2-astra` |
+| Class | Use | Tier | Claude Code | Codex | Antigravity (`agy`) |
+|---|---|---|---|---|---|
+| `mechanical` | Unambiguous, repeatable work | `small` | `haiku` | `gpt-6-luna` | `gemini-4-hydrogen-medium` |
+| `simple` | Bounded work with clear tests | `standard` | `sonnet` | `gpt-6.1-terra` | `gemini-4-hydrogen-high` |
+| `complex` | Cross-cutting work or integration | `strong` | `opus` | `gpt-6.2-sol` | `gemini-4-neon-high` |
+| `exceptional` | Especially difficult or high-stakes judgment | `frontier` | `fable` | `gpt-6.2-astra` | `gemini-4-neon-xhigh` |
+| `fact-check` | Independently verify claims and sources | `frontier` | `fable` | `gpt-6.2-astra` | `gemini-4-neon-xhigh` |
 
-OpenCode uses the Codex IDs with `openai/` prepended; oh-my-pi uses `openai-codex/`. Herdr Spawn passes the selected model to the harness; it does not verify account access or pick a fallback. Built-in routed OpenCode launches use a private server and merge the selected model into the child shell's `OPENCODE_CONFIG_CONTENT`, keeping the other inline settings; malformed inline JSON aborts the launch.
+OpenCode uses the Codex IDs with `openai/` prepended; oh-my-pi uses `openai-codex/`; Antigravity (`agy`) uses the Gemini IDs above, overridable with `model:agy:<tier>` in `agents.conf`. Herdr Spawn passes the selected model to the harness; it does not verify account access or pick a fallback. Built-in routed OpenCode launches use a private server and merge the selected model into the child shell's `OPENCODE_CONFIG_CONTENT` (and `{occonfig}`), setting both `.model` and `.agent.build.model` while preserving other keys so the TUI never falls back to a global or recent model; malformed inline JSON aborts the launch.
 
 Override a tier in `agents.conf` with `model:<agent>:<tier> <id>`. Claude aliases depend on the host: on Anthropic, `sonnet` and `opus` resolve to Sonnet 5.5 and Opus 5.5; other hosts may resolve to older versions. Pin a supported ID if the version matters:
 

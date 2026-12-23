@@ -256,3 +256,25 @@ test('coordinator-ask denies for an orchestrator lane that is still working', as
   await f.setDb({ agents: [{ name: 'orch-1', tokens: { lane_of: 'coord', lane_mode: 'orchestrator', lane_state: 'working' } }] });
   await expectDeny(f, ['orch-1']);
 });
+
+test('coordinator-ask sends an orchestrator lane to escalate without an asked marker', async t => {
+  const f = await fixture(t);
+  const marker = join(f.state, 'herdr-spawn', 'asked-coord');
+  const expected = 'You are an orchestrator lane. Never ask the human directly; '
+    + 'escalate open questions to your coordinator with lane.sh escalate.';
+  for (const extra of [{}, { HERDR_ENV: '0', HC_TERMINAL_ID: 'coord' }]) {
+    const reason = await deny(f, { ...extra, LANE_MODE: 'orchestrator' });
+    assert.equal(reason, expected);
+    await assert.rejects(access(marker), { code: 'ENOENT' });
+  }
+  // Zero child lanes: the orchestrator is still denied without querying Herdr for lanes.
+  assert.deepEqual(await f.envCalls(), []);
+  // With a working lane too, the orchestrator still gets its own escalation instructions.
+  await f.setDb({ agents: [{ name: 'w1', tokens: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'working' } }] });
+  for (const extra of [{}, { HERDR_ENV: '0', HC_TERMINAL_ID: 'coord' }]) {
+    const reason = await deny(f, { ...extra, LANE_MODE: 'orchestrator' });
+    assert.equal(reason, expected);
+    await assert.rejects(access(marker), { code: 'ENOENT' });
+  }
+  assert.deepEqual(await f.envCalls(), []);
+});
