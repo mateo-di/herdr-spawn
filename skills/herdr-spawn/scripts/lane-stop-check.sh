@@ -54,13 +54,15 @@ own_lanes() {
   '
 }
 
-# Prints what to close now among the finished own lanes and spawned sessions; records in $1 when each was last named.
-to_close() { # <asked file>
-  local every=${HERDR_SPAWN_CLOSE_REMIND_MINUTES:-60} out lanes sessions key=${pane//[!A-Za-z0-9_-]/_}
+# Prints what to close now among the finished own lanes and spawned sessions, and records when each was last named.
+to_close() {
+  local every=${HERDR_SPAWN_CLOSE_REMIND_MINUTES:-60} out lanes sessions key=${pane//[!A-Za-z0-9_-]/_} asked
+  asked=$state/closeask-$key
   [[ $every =~ ^[0-9]{1,6}$ ]] || every=60
-  [ "$((10#$every))" -gt 0 ] || return 0
-  out=$("$dir/lanes-of.sh" "$mode" "$pane" --children | jq -rs --argjson now "$(date +%s)" --argjson every "$((10#$every * 60))" \
-    --arg asked "$(cat "$1" 2>/dev/null)" --arg queued "$(cat "$state/queue-$key.txt" "$state/app-queue-$key.txt"* 2>/dev/null)" '
+  every=$((10#$every * 60))
+  [ "$every" -gt 0 ] || return 0
+  out=$("$dir/lanes-of.sh" "$mode" "$pane" --children | jq -rs --argjson now "$(date +%s)" --argjson every "$every" \
+    --arg asked "$(cat "$asked" 2>/dev/null)" --arg queued "$(cat "$state/queue-$key.txt" "$state/app-queue-$key.txt"* 2>/dev/null)" '
     ([$asked | split("\n")[] | capture("^(?<t>[0-9]+) (?<r>.+)$") | {key: .r, value: (.t | tonumber)}] | from_entries) as $last
     | [.[] | .lane = (.l.lane_of != null)
       | select(.state == "live" and if .lane then .l.lane_state == "done" and .agent_status != "blocked"
@@ -68,8 +70,8 @@ to_close() { # <asked file>
       | .r = (.l.lane_report // .at | tostring | gsub("\\s"; "_")) | "\t\(.l.lane_report // .at)\t" as $q | select($queued | contains($q) | not)
       | .t = ($last[.r] // 0) | .due = ($now - .t >= $every)] | select(length > 0) | . as $all
     | ([true, false] | map(. as $lane | $all | map(select(.due and .lane == $lane) | .shown) | join(", ")) | join("\u001f")), (.[] | "\(if .due then $now else .t end) \(.r)")') || return 0
-  if [ -z "$out" ]; then rm -f "$1"; return 0; fi
-  (umask 077; mkdir -p "$state" && printf '%s\n' "${out#*$'\n'}" >"$1") || return 0
+  if [ -z "$out" ]; then rm -f "$asked"; return 0; fi
+  (umask 077; mkdir -p "$state" && printf '%s\n' "${out#*$'\n'}" >"$asked") || return 0
   IFS=$'\x1f' read -r lanes sessions <<<"${out%%$'\n'*}"
   [ -z "$lanes" ] || echo "Lanes done but still open: $lanes. Close each one whose result you have verified and integrated: $dir/lane.sh close <lane>... (it records how to reopen the conversation). Leave open only a lane you are about to send corrections or more work."
   [ -z "$sessions" ] || echo "Sessions you started, now idle: $sessions. Close each one that finished its task and that neither you nor the user will use again: $dir/lane.sh close <name>... Leave the others open."
@@ -128,7 +130,7 @@ fi
 if [ -z "$reason" ]; then
   rm -f "$count"
   if [ -z "$lane" ] || [ "$lane" = orchestrator ]; then
-    to_close "$state/closeask-${pane//[!A-Za-z0-9_-]/_}"
+    to_close
   fi
   exit 0
 fi
