@@ -200,3 +200,63 @@ test('an escalated own lane beside a working one gets an idle orchestrator repor
   assert.match(text, /\[lane orch\] stopped without reporting done or escalating/);
   assert.doesNotMatch(text, /blocked child/);
 });
+
+test('a vanished lane whose report is in closed.jsonl gives no exited notice, but one not in it still does', async t => {
+  const prev = [
+    { name: 'kept', pane_id: 'w1:p2', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: 'r-kept' },
+    { name: 'gone', pane_id: 'w1:p3', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: 'r-gone' },
+  ];
+  const root = await mkdtemp(join(tmpdir(), 'lanes-watch-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const herdr = join(root, 'herdr');
+  await writeFile(herdr, fakeHerdr);
+  await chmod(herdr, 0o700);
+  const stateRoot = join(root, 'state');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'seen-coord.json'), JSON.stringify(prev));
+  await writeFile(join(state, 'closed.jsonl'), JSON.stringify({ at: 'w1:p3', name: 'gone', report: 'r-gone' }) + '\n');
+  const agentList = join(root, 'agents.json');
+  const prompt = join(root, 'prompt.txt');
+  await writeFile(agentList, JSON.stringify(none));
+  const env = {
+    ...process.env,
+    PATH: `${root}:${process.env.PATH}`,
+    XDG_STATE_HOME: stateRoot,
+    HERDR_SPAWN_WATCH_INTERVAL: '1',
+    FAKE_AGENT_LIST: agentList,
+    FAKE_PROMPT_FILE: prompt,
+  };
+  const proc = spawn('bash', [watch, 'coord'], { cwd: root, env, stdio: 'ignore' });
+  t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill(); });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane kept\] exited/);
+  assert.doesNotMatch(text, /\[lane gone\]/);
+});
+
+test('a queued done notice for a gone pane in closed.jsonl is not delivered', async t => {
+  const prev = [
+    { name: 'doneone', pane_id: 'w1:p2', agent: 'claude', agent_status: 'idle', completion_seq: 2, mode: 'unit', state: 'done', note: 'did it', report: '/tmp/r1.md' },
+    { name: 'gone', pane_id: 'w1:p3', agent: 'claude', agent_status: 'working', completion_seq: 0, mode: 'unit', state: 'working', note: null, report: 'r-gone' },
+  ];
+  const root = await mkdtemp(join(tmpdir(), 'lanes-watch-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const herdr = join(root, 'herdr');
+  await writeFile(herdr, fakeHerdr);
+  await chmod(herdr, 0o700);
+  const stateRoot = join(root, 'state');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'seen-coord.json'), JSON.stringify(prev));
+  await writeFile(join(state, 'closed.jsonl'), JSON.stringify({ at: 'w1:p2', name: 'doneone', report: '/tmp/r1.md' }) + '\n');
+  await writeFile(join(state, 'queue-coord.txt'), 'done\tw1:p2\t/tmp/r1.md\t[lane doneone] done: did it. Read its report: /tmp/r1.md\n');
+  const agentList = join(root, 'agents.json');
+  const prompt = join(root, 'prompt.txt');
+  await writeFile(agentList, JSON.stringify(none));
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, XDG_STATE_HOME: stateRoot, HERDR_SPAWN_WATCH_INTERVAL: '1', FAKE_AGENT_LIST: agentList, FAKE_PROMPT_FILE: prompt };
+  const proc = spawn('bash', [watch, 'coord'], { cwd: root, env, stdio: 'ignore' });
+  t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill(); });
+  const text = await waitForFile(prompt);
+  assert.match(text, /\[lane gone\] exited/);
+  assert.doesNotMatch(text, /doneone/);
+});

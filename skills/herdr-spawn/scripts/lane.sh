@@ -386,8 +386,8 @@ close_info() { # <lane> <owner>
 # owner's or not finished; --force skips only the finished checks, for its children too. Never dies, so one refusal
 # does not stop the others.
 close_lane() { # <lane> <owner> [<addresses of the sessions being closed above it>]
-  local lane=$1 owner=$2 above="${3:- }" rec at shown verdict subs sub rc=0 tries=${HERDR_SPAWN_CLOSE_WAIT:-10} surface=tui
-  [[ $tries =~ ^[0-9]{1,3}$ ]] || tries=10
+  local lane=$1 owner=$2 above="${3:- }" rec at shown verdict subs sub rc=0 tries=${HERDR_SPAWN_CLOSE_WAIT:-30} surface=tui
+  [[ $tries =~ ^[0-9]{1,3}$ ]] || tries=30
   while :; do
     rec=$(close_info "$lane" "$owner") || { echo "lane.sh: no live lane or session $lane" >&2; return 1; }
     read -r at shown verdict < <(jq -r '"\(.at) \(.shown) \(.verdict)"' <<<"$rec")

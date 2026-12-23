@@ -13,8 +13,9 @@
 # and the watcher wakes it.
 # A coordinator or orchestrator that leaves lanes open after they reported done is told to close them, in one block per
 # report, again after HERDR_SPAWN_CLOSE_REMIND_MINUTES (default 60, 0 turns it off) while they stay open. A lane whose
-# done notice is still queued is not counted: its coordinator has not heard of it yet. Any session is told the same of
-# the ordinary sessions it spawned, once they are idle after a turn.
+# done notice is still queued is not counted: its coordinator has not heard of it yet. One whose agent still works is:
+# it declares done in mid-turn, its coordinator may never stop again, and lane.sh close waits for that turn. Any
+# session is told the same of the ordinary sessions it spawned, once they are idle after a turn.
 # After three blocks in a row the stop goes through and the watcher's stopped notice takes over, rather than
 # spinning the agent. The count starts over when the lane's lane_report token changes (lane.sh, including a
 # coordinator's reply, sets a fresh one), so the count file is the only state this script keeps.
@@ -62,7 +63,7 @@ to_close() { # <asked file>
     --arg asked "$(cat "$1" 2>/dev/null)" --arg queued "$(cat "$state/queue-$key.txt" "$state/app-queue-$key.txt"* 2>/dev/null)" '
     ([$asked | split("\n")[] | capture("^(?<t>[0-9]+) (?<r>.+)$") | {key: .r, value: (.t | tonumber)}] | from_entries) as $last
     | [.[] | .lane = (.l.lane_of != null)
-      | select(.state == "live" and if .lane then .l.lane_state == "done" and (.agent_status | IN("working", "blocked") | not)
+      | select(.state == "live" and if .lane then .l.lane_state == "done" and .agent_status != "blocked"
           else .turns > 0 and (.agent_status | IN("idle", "done")) end)
       | .r = (.l.lane_report // .at | tostring | gsub("\\s"; "_")) | "\t\(.l.lane_report // .at)\t" as $q | select($queued | contains($q) | not)
       | .t = ($last[.r] // 0) | .due = ($now - .t >= $every)] | select(length > 0) | . as $all

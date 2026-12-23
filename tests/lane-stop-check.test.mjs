@@ -40,7 +40,7 @@ if (a === 'ls') {
   if ((db.arrayGet || []).includes(b)) { process.stdout.write('[]'); process.exit(0); }
   const t = (db.terminals || []).find(t => t.address === b);
   if (!t) process.exit(1);
-  out({ name: t.name, labels: t.labels || {}, state: t.state, status: t.status });
+  out({ name: t.name, labels: t.labels || {}, state: t.state, status: t.status, turn: t.turn || 0 });
 } else {
   process.exit(1);
 }
@@ -343,4 +343,162 @@ test('lane-stop-check puts an escalated own lane before a blocked one', async t 
     { name: 'esc', pane_id: 'p-esc', agent_status: 'idle', tokens: childTokens('pane-1', 'escalated') },
   ] });
   assert.match((await f.runCheck()).stdout, /^Lanes waiting on your answer: esc\./);
+});
+
+test('lane-stop-check reminds a coordinator to close a done lane once, then stays silent', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [
+    { name: 'l1', pane_id: 'p-l1', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done l1' } },
+  ] });
+  assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
+  assert.equal((await f.runCheck()).stdout, '');
+});
+
+test('lane-stop-check reminds again for a new report and after the reminder ages out', async t => {
+  const f = await fixture(t);
+  const lane = report => ({ pane: {}, agents: [
+    { name: 'l1', pane_id: 'p-l1', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: report, lane_note: 'done l1' } },
+  ] });
+  await f.setDb(lane('/tmp/r1.md'));
+  assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
+  assert.equal((await f.runCheck()).stdout, '');
+
+  await f.setDb(lane('/tmp/r2.md'));
+  assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
+  assert.equal((await f.runCheck()).stdout, '');
+
+  const asked = join(f.state, 'herdr-spawn', 'closeask-pane-1');
+  await writeFile(asked, `${Math.floor(Date.now() / 1000) - 3700} /tmp/r2.md\n`);
+  assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
+});
+
+test('lane-stop-check does not remind about a done lane while its report is queued, its agent is blocked, or reminders are off', async t => {
+  const f = await fixture(t);
+  const base = { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done l1' };
+  const setLane = (agent_status, extra) => f.setDb({ pane: {}, agents: [
+    { name: 'l1', pane_id: 'p-l1', agent: 'claude', agent_status, completion_seq: 2, tokens: { ...base, ...extra } },
+  ] });
+
+  await setLane('idle');
+  const state = join(f.state, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'queue-pane-1.txt'), 'done\tl1\t/tmp/r1.md\t[lane l1] done\n');
+  assert.equal((await f.runCheck()).stdout, '');
+
+  await rm(join(state, 'queue-pane-1.txt'));
+  await setLane('blocked');
+  assert.equal((await f.runCheck()).stdout, '');
+
+  await setLane('idle');
+  assert.equal((await f.runCheck({ HERDR_SPAWN_CLOSE_REMIND_MINUTES: '0' })).stdout, '');
+
+  // It declares done in mid-turn; its coordinator may not stop again after that turn ends.
+  await setLane('working');
+  assert.match((await f.runCheck()).stdout, /^Lanes done but still open: l1\./);
+});
+
+test('lane-stop-check reminds in the app and stays silent when the app queue holds the report', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'coord', name: 'coord' },
+    { address: 'w1:p2', parent: 'coord', name: 'l1', state: 'live',
+      labels: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done l1' },
+      status: { state: 'idle' } },
+  ] });
+  const env = { HERDR_ENV: '0', HC_TERMINAL_ID: 'coord' };
+  const state = join(f.state, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'app-queue-coord.txt'), 'done\tl1\t/tmp/r1.md\t[lane l1] done\n');
+  assert.equal((await f.runCheck(env)).stdout, '');
+
+  await rm(join(state, 'app-queue-coord.txt'));
+  assert.match((await f.runCheck(env)).stdout, /^Lanes done but still open: l1\./);
+});
+
+test('lane-stop-check puts an escalated lane before a done one and ignores a unit lane', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: { lane_of: 'coord', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/self.md' }, agents: [] });
+  assert.equal((await f.runCheck({ LANE_MODE: 'unit' })).stdout, '');
+
+  await f.setDb({ pane: {}, agents: [
+    { name: 'esc', pane_id: 'p-esc', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'escalated', lane_report: '/tmp/q.md' } },
+    { name: 'done', pane_id: 'p-done', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done' } },
+  ] });
+  assert.match((await f.runCheck()).stdout, /^Lanes waiting on your answer: esc\./);
+});
+
+test('lane-stop-check reminds a TUI coordinator about an idle ordinary session once, then silence', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [
+    { name: 's1', pane_id: 'p-s1', agent: 'claude', agent_status: 'idle', completion_seq: 1,
+      tokens: { spawned_by: 'pane-1' } },
+  ] });
+  assert.match((await f.runCheck()).stdout, /^Sessions you started, now idle: s1\./);
+  assert.equal((await f.runCheck()).stdout, '');
+});
+
+test('lane-stop-check does not remind about an ordinary TUI session at turn 0 or still working', async t => {
+  const f = await fixture(t);
+  for (const [agent_status, completion_seq] of [['idle', 0], ['working', 1]]) {
+    await f.setDb({ pane: {}, agents: [
+      { name: 's1', pane_id: 'p-s1', agent: 'claude', agent_status, completion_seq,
+        tokens: { spawned_by: 'pane-1' } },
+    ] });
+    assert.equal((await f.runCheck()).stdout, '');
+  }
+});
+
+test('lane-stop-check reminds an app coordinator about an idle ordinary session once, then silence', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [], terminals: [
+    { address: 'coord', name: 'coord' },
+    { address: 's1', parent: 'coord', name: 's1', state: 'live', turn: 1,
+      labels: { spawned_by: 'coord' }, status: { state: 'idle' } },
+  ] });
+  const env = { HERDR_ENV: '0', HC_TERMINAL_ID: 'coord' };
+  assert.match((await f.runCheck(env)).stdout, /^Sessions you started, now idle: s1\./);
+  assert.equal((await f.runCheck(env)).stdout, '');
+});
+
+test('lane-stop-check does not remind about an ordinary app session at turn 0 or still working', async t => {
+  const f = await fixture(t);
+  const env = { HERDR_ENV: '0', HC_TERMINAL_ID: 'coord' };
+  for (const [status, turn] of [[{ state: 'idle' }, 0], [{ state: 'working' }, 1]]) {
+    await f.setDb({ pane: {}, agents: [], terminals: [
+      { address: 'coord', name: 'coord' },
+      { address: 's1', parent: 'coord', name: 's1', state: 'live', turn,
+        labels: { spawned_by: 'coord' }, status },
+    ] });
+    assert.equal((await f.runCheck(env)).stdout, '');
+  }
+});
+
+test('lane-stop-check gives both done-lane and idle-session lines together', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: {}, agents: [
+    { name: 'l1', pane_id: 'p-l1', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done l1' } },
+    { name: 's1', pane_id: 'p-s1', agent: 'claude', agent_status: 'idle', completion_seq: 1,
+      tokens: { spawned_by: 'pane-1' } },
+  ] });
+  const { stdout } = await f.runCheck();
+  assert.match(stdout, /^Lanes done but still open: l1\./m);
+  assert.match(stdout, /^Sessions you started, now idle: s1\./m);
+});
+
+test('lane-stop-check reminds an orchestrator with a done own lane', async t => {
+  const f = await fixture(t);
+  await f.setDb({ pane: orchTokens, agents: [
+    { name: 'child', pane_id: 'p-child', agent: 'claude', agent_status: 'idle', completion_seq: 2,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'done', lane_report: '/tmp/r1.md', lane_note: 'done child' } },
+    { name: 'busy', pane_id: 'p-busy', agent: 'claude', agent_status: 'working', completion_seq: 0,
+      tokens: { lane_of: 'pane-1', lane_mode: 'unit', lane_state: 'working', lane_report: 'r2' } },
+  ] });
+  const { stdout } = await f.runCheck();
+  assert.match(stdout, /^Lanes done but still open: child\./);
+  assert.doesNotMatch(stdout, /\bbusy\b/);
 });

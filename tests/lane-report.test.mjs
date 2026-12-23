@@ -151,5 +151,5 @@ test('a queued milestone superseded by a later done is dropped while the done is
     text = await readFile(prompt, 'utf8').catch(() => undefined);
     if (text === undefined) await new Promise(r => setTimeout(r, 100));
   }
-  assert.equal(text, '[lane l1] done: l1 note. Read its report: /tmp/reports/b.md');
+  assert.equal(text, `[lane l1] done: l1 note. Read its report: /tmp/reports/b.md. Once verified and integrated, close it: ${laneSh} close l1`);
 });
