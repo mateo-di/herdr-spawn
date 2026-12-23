@@ -241,6 +241,39 @@ test('board app statuses, terminal name arg, no lanes, age formats, read-only', 
   assert.match(r5.stdout, /appHuman/);
 });
 
+for (const mode of ['TUI', 'app']) {
+  test(`board ${mode} drops a startup dialog once it was answered`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'herdr-board-startup-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await makeStubs(root);
+    const report = `/tmp/r/${Math.floor(Date.now() / 1000)}-1-2.md`;
+    // [name, goal_startup, lane_state, agent status, expected board status]
+    const lanes = [
+      ['openDialog', 'blocked', 'working', 'blocked', 'needs-human'],
+      ['unknownAgent', 'blocked', 'working', null, 'needs-human'],
+      ['nowWorking', 'blocked', 'working', 'working', 'working'],
+      ['nowStopped', 'blocked', 'working', 'idle', 'stopped'],
+      ['nowEscalated', 'blocked', 'escalated', 'idle', 'needs-coordinator'],
+      ['nowDone', 'blocked', 'done', 'idle', 'done'],
+      ['doneAndGone', 'blocked', 'done', null, 'done'],
+      ['doneNewDialog', 'blocked', 'done', 'blocked', 'needs-human'],
+      ['failedStart', 'failed', 'working', 'idle', 'needs-human'],
+      ['failedThenDone', 'failed', 'done', 'idle', 'done'],
+    ];
+    const meta = ([, goal_startup, lane_state]) => ({ lane_of: 'coord', lane_mode: 'unit', lane_state, lane_note: 'n', lane_report: report, goal_startup });
+    const db = mode === 'TUI'
+      ? Object.fromEntries(lanes.map(l => [l[0], { pane_id: `p${l[0]}`, name: l[0], agent_status: l[3], tokens: meta(l) }]))
+      : { terminals: Object.fromEntries(lanes.map(l => [l[0], { address: `t${l[0]}`, parent: 'coord', name: l[0], labels: meta(l), status: l[3] && { state: l[3] }, state: 'live' }])) };
+    const dbFile = join(root, 'db.json');
+    await writeFile(dbFile, JSON.stringify(db));
+    const env = { ...process.env, PATH: `${root}:${process.env.PATH}`, TUI_DB: dbFile, APP_DB: dbFile,
+      ...(mode === 'TUI' ? { HERDR_ENV: '1', HERDR_PANE_ID: 'coord' } : { HERDR_ENV: '', HC_TERMINAL_ID: 'coord', HC_SOCKET: 'mock-socket', HC_SESSION: 'mock-session' }) };
+    const { stdout } = await run('bash', [join(scripts, 'lane.sh'), 'board', '--json'], { cwd: root, env, timeout: 10000 });
+    const shown = Object.fromEntries(JSON.parse(stdout).lanes.map(l => [l.name, l.status]));
+    assert.deepEqual(shown, Object.fromEntries(lanes.map(l => [l[0], l[4]])));
+  });
+}
+
 test('board TUI with explicit pane shows that coordinator lanes', async t => {
   const root = await mkdtemp(join(tmpdir(), 'herdr-board-tui-pane-'));
   t.after(() => rm(root, { recursive: true, force: true }));
