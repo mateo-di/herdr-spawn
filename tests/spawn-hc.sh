@@ -1093,7 +1093,7 @@ check_agy() {
   : >"$TEST_ARGS"
   run_spawn "${lane[@]}" agy agy-lane "$prompt"
   if hc_has_no_notify; then exit 1; fi
-  sed '/^## Goal$/q' "$(goal_dir)/brief.md" | grep -Fq 'outside your terminal sandbox'
+  sed '/^## Goal$/q' "$(goal_dir)/brief.md" | grep -Fq 'lane.sh outside your terminal sandbox'
   grep -Fxq 'goal_mode=managed' "$TEST_ARGS"
   grep -Fq 'export LANE_MODE=unit; export LANE_COORDINATOR=t-parent;' "$TEST_ARGS"
   jq -e '.goal_mode == "managed" and .agent == "agy" and .lane_mode == "unit"
