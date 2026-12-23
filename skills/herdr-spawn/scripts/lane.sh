@@ -520,8 +520,11 @@ if [ "$cmd" = board ]; then
       (($r // "") | split("/") | (last // "") | rtrimstr(".md")) as $base
       | ($base | split("-")[0] // "") as $e
       | (if ($e | test("^[0-9]+$")) then ($e | tonumber) else null end);
+    # spawn.sh records a startup dialog once and nothing clears it, so it counts only until the lane shows it moved on.
+    def startup_stuck: (.lane_state | IN("done", "escalated") | not)
+      and (.goal_startup == "failed" or (.goal_startup == "blocked" and (.agent_status | IN("working", "idle", "done") | not)));
     def status($waiting):
-      if .agent_status == "blocked" or .goal_startup == "blocked" or .goal_startup == "failed" then "needs-human"
+      if .agent_status == "blocked" or startup_stuck then "needs-human"
       elif .lane_state == "escalated" then "needs-coordinator"
       elif .goal_startup == "pending" then "starting"
       elif (.mode == "app") and .lane_state != "done" and ((.term_state != "live") or (.agent_status == null and (.launch_live != true))) then "exited"
