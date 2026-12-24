@@ -54,13 +54,15 @@ hold_for() { # <names> <last sentence>
 }
 
 reason='' report=-
-lane=${LANE_MODE:-}
-if [ -z "$lane" ] && [ "$app" = 0 ]; then
-  # A Herdr restart drops the lane's LANE_MODE export; lane.sh restore puts its lane_mode token back. Any pane can
-  # set tokens, so only a lane's own pair counts: a lane_of and a lane_mode that spawn.sh could have written.
-  lane=$(herdr agent get "$pane" 2>/dev/null | jq -r '.result.agent.tokens
-    | select((.lane_of // "" | test("^[A-Za-z0-9][A-Za-z0-9_:.-]*$")) and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator"))
-    | .lane_mode') || lane=''
+lane=${LANE_MODE:-} coord=${LANE_COORDINATOR:-}
+if [ -z "$lane" ] || [ -z "$coord" ]; then
+  # A Herdr restart drops the lane's LANE_* exports; the app's labels survive it, and in the TUI lane.sh restore
+  # puts the lane_mode token back. Any pane can set them, so only a lane's own pair counts: a lane_of and a
+  # lane_mode that spawn.sh could have written.
+  read -r label_mode label_of < <(if [ "$app" = 1 ]; then (unset HC_TERMINAL_ID; hc get "$pane" --json 2>/dev/null) | jq '.labels'
+    else herdr agent get "$pane" 2>/dev/null | jq '.result.agent.tokens'; fi | jq -r '
+    select((.lane_of // "" | test("\\A[A-Za-z0-9][A-Za-z0-9_:.-]*\\z")) and (.lane_mode == "unit" or .lane_mode == "driver" or .lane_mode == "orchestrator"))
+    | "\(.lane_mode) \(.lane_of)"') && lane=${lane:-$label_mode} coord=${coord:-$label_of}
 fi
 if [ -n "$lane" ]; then
   if [ "$app" = 1 ]; then
@@ -103,13 +105,13 @@ if [ -z "$reason" ]; then rm -f "$count"; exit 0; fi
 { read -r n last sent <"$count"; } 2>/dev/null || n=0
 [ "${last:-}" = "$report" ] || { n=0; sent=; }
 if [ "$n" -ge 3 ]; then
-  if [ "$app" = 1 ] && [ -n "${LANE_MODE:-}" ] && [ -z "${sent:-}" ] && [ -n "${LANE_COORDINATOR:-}" ]; then
+  if [ "$app" = 1 ] && [ -n "$lane" ] && [ -z "${sent:-}" ] && [ -n "$coord" ]; then
     echo "$n $report sent" >"$count"
     name=$(hc get "$pane" --json 2>/dev/null | jq -r '.name // empty') || name=''
     [ -n "$name" ] || name=$pane
     detach='nohup'
     if command -v setsid >/dev/null; then detach=setsid; fi
-    "$detach" hc send "$LANE_COORDINATOR" -- "[lane $name] stopped without reporting done or escalating (mode $LANE_MODE, terminal $pane). Check it: hc read $name --lines 120; nudge it with: $dir/lane.sh reply $name \"<what to do next>\"" </dev/null >/dev/null 2>&1 &
+    "$detach" hc send "$coord" -- "[lane $name] stopped without reporting done or escalating (mode $lane, terminal $pane). Check it: hc read $name --lines 120; nudge it with: $dir/lane.sh reply $name \"<what to do next>\"" </dev/null >/dev/null 2>&1 &
   fi
   exit 0
 fi

@@ -1578,6 +1578,32 @@ test('App-mode post, events, peers, and wait-event resolve lane_of from hc get l
   assert.notEqual(rCoordPost.status, 0, 'post without lane_of label must fail');
 });
 
+test('App-mode milestone, done and working resolve the lane from hc get labels when LANE_* is unset', async t => {
+  const { detail, laneEnv, coordEnv, sendsPath, stateRoot } = await setupApp(t);
+  const reports = `/tmp/hs-t-${process.pid}`;
+  t.after(() => rm(reports, { recursive: true, force: true }));
+  const run = (env, ...args) => spawnSync('bash', [laneSh, ...args], {
+    env: { ...env, HERDR_SPAWN_REPORT_DIR: reports, HERDR_SPAWN_DONE_COALESCE_SEC: '0' }, encoding: 'utf8',
+  });
+  const resumed = laneEnv('tA');
+  delete resumed.LANE_COORDINATOR;
+  delete resumed.LANE_MODE;
+
+  for (const args of [['working'], ['milestone', 'PR opened', detail], ['done', 'all merged', detail]]) {
+    const r = run(resumed, ...args);
+    assert.equal(r.status, 0, `${args[0]}: ${r.stderr}`);
+  }
+  const sent = await readFile(sendsPath, 'utf8').catch(() => '')
+    + await readFile(join(stateRoot, 'herdr-spawn', 'app-queue-tCoord.txt'), 'utf8').catch(() => '');
+  assert.match(sent, /\[lane lane-a\] milestone: PR opened/);
+  assert.match(sent, /\[lane lane-a\] done: all merged/);
+
+  // A terminal without lane labels is not a lane.
+  const notLane = run(coordEnv(), 'milestone', 'x', detail);
+  assert.notEqual(notLane.status, 0);
+  assert.match(notLane.stderr, /LANE_COORDINATOR is not set/);
+});
+
 test('HERDR_SPAWN_DEDUP_WINDOW env fallback applies when HERDR_SPAWN_PEER_DEDUP_SEC is unset', async t => {
   const { boardDir, detail, laneEnv } = await setupApp(t);
   const env1 = laneEnv('tA', 'tCoord', { HERDR_SPAWN_DEDUP_WINDOW: '60' });
