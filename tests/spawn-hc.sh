@@ -1061,6 +1061,7 @@ check_omp() {
   run_spawn --task simple omp omp-routed "$prompt"
   calls '.[0].argv[-3:] == ["--model", "openai-codex/gpt-6.1-terra", $brief]'
   run_spawn "${lane[@]}" omp omp-lane "$prompt"
+  if grep -Fq 'terminal sandbox' "$(goal_dir)/brief.md"; then exit 1; fi
   calls --arg dir "$adapters" --arg file "$(goal_dir)/brief.md" 'map([.session_name, .argv]) == [["lane-omp-lane",
     ["--model", "openai-codex/gpt-6.1-terra", "--no-title", "-e", $dir + "/herdr-spawn.ts", "--goal", $goal,
      "--append-system-prompt", $file, "-e", $dir + "/herdr-lanes.ts"]]]'
@@ -1092,6 +1093,7 @@ check_agy() {
   : >"$TEST_ARGS"
   run_spawn "${lane[@]}" agy agy-lane "$prompt"
   if hc_has_no_notify; then exit 1; fi
+  sed '/^## Goal$/q' "$(goal_dir)/brief.md" | grep -Fq 'lane.sh outside your terminal sandbox'
   grep -Fxq 'goal_mode=managed' "$TEST_ARGS"
   grep -Fq 'export LANE_MODE=unit; export LANE_COORDINATOR=t-parent;' "$TEST_ARGS"
   jq -e '.goal_mode == "managed" and .agent == "agy" and .lane_mode == "unit"

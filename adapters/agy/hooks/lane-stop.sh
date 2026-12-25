@@ -27,4 +27,6 @@ if [ -z "$reason" ]; then
   exit 0
 fi
 
+# Every reason names a lane.sh command, and agy's terminal sandbox cannot see that script.
+reason+=' Run lane.sh outside your terminal sandbox, which hides it.'
 jq -cn --arg r "$reason" '{decision: "continue", reason: $r}'

@@ -641,6 +641,10 @@ prepare_launch() {
     protocol=${protocol//LANE_SH/$scriptdir/lane.sh}
     protocol=${protocol//HEAVY_SH/$scriptdir/heavy.sh}
     protocol=${protocol//SPAWN_SH/$scriptdir/spawn.sh}
+    # agy's terminal sandbox cannot see the home directory. Only lane.sh is named: heavy.sh runs the lane's own commands.
+    if [ "$agent" = agy ]; then
+      protocol+=$'\n\n'"Your terminal sandbox hides lane.sh, so inside it lane.sh fails with \"No such file or directory\". Run $scriptdir/lane.sh outside your terminal sandbox from the first try, and leave a permission dialog open if one appears."
+    fi
     (
       umask 077
       {
