@@ -538,6 +538,12 @@ while :; do
     id="$kind"$'\t'"$lane"$'\t'"$report"
     case $seen in *$'\n'"$id"$'\n'*) continue ;; esac
     seen+="$id"$'\n'
+    # lane.sh close ended this lane after this report, so the coordinator already acted on it.
+    if jq -Rne --arg at "$lane" --arg r "$report" 'any(inputs | fromjson?; .at == $at and .report == $r)' "$state/closed.jsonl" >/dev/null 2>&1 &&
+      ! hc get "$lane" --json 2>/dev/null | jq -e '.state == "live"' >/dev/null 2>&1; then
+      log "dropped $kind on closed lane $lane"
+      continue
+    fi
     if [ "$kind" = "escalation" ] || [ "$kind" = "milestone" ]; then
       lrc=0
       laneinfo=$(hc get "$lane" --json 2>/dev/null) || lrc=$?

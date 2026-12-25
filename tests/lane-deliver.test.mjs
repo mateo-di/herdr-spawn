@@ -47,6 +47,7 @@ if (args[0] === 'get' && args[2] === '--json') {
   if (t === 'faillane' && !fs.existsSync(path.join(root, 'faillane-ok'))) {
     process.exit(5);
   }
+  if (process.env.FAKE_HC_GONE_GET === t) process.exit(3);
   console.log(JSON.stringify({ address: t, name: t, state: 'live', status: { state: statusOf(t) }, labels: labelsOf(t) }));
   process.exit(0);
 }
@@ -288,6 +289,56 @@ test('a stale sending file is delivered once the coordinator is idle', async t =
   assert.ok(!existsSync(join(state, 'deliver-coord.lock')), 'deliverer did not exit');
 
   deliverer.kill();
+});
+
+test('a queued done notice is dropped when the lane is in closed.jsonl and hc get exits 3', async t => {
+  const { root, stateRoot, reportDir, statusDir, env } = await setup(t);
+  t.after(() => stopDeliverer(stateRoot));
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  const report = join(reportDir, 'r.md');
+  await writeFile(join(state, 'closed.jsonl'), JSON.stringify({ at: 'lane', report }) + '\n');
+  await writeFile(join(state, 'app-queue-coord.txt'),
+    `done\tlane\t${report}\t[lane lane] done: note. Read its report: ${report}\n`);
+  startDeliverer({ ...env, FAKE_HC_GONE_GET: 'lane' }, 'coord');
+  await until(() => !existsSync(join(state, 'app-queue-coord.txt')), 'queue not drained');
+  await until(() => !existsSync(join(state, 'deliver-coord.lock')), 'deliverer did not exit');
+  assert.deepEqual(readSends(root), []);
+  const log = readFileSync(join(state, 'deliver-coord.log'), 'utf8');
+  assert.match(log, /dropped done on closed lane lane/);
+});
+
+test('a queued done notice is delivered when the lane is in closed.jsonl but still live', async t => {
+  const { root, stateRoot, reportDir, statusDir, env } = await setup(t);
+  t.after(() => stopDeliverer(stateRoot));
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  const report = join(reportDir, 'r.md');
+  await writeFile(join(state, 'closed.jsonl'), JSON.stringify({ at: 'lane', report }) + '\n');
+  await writeFile(join(state, 'app-queue-coord.txt'),
+    `done\tlane\t${report}\t[lane lane] done: note. Read its report: ${report}\n`);
+  startDeliverer(env, 'coord');
+  await until(() => readSends(root).length === 1, 'not delivered');
+  await until(() => !existsSync(join(state, 'app-queue-coord.txt')), 'queue not drained');
+  assert.match(readSends(root)[0].text, /\[lane lane\] done: note\./);
+});
+
+test('a queued done notice is delivered when closed.jsonl record at is another lane', async t => {
+  const { root, stateRoot, reportDir, statusDir, env } = await setup(t);
+  t.after(() => stopDeliverer(stateRoot));
+  await writeFile(join(statusDir, 'coord'), 'idle');
+  const state = join(stateRoot, 'herdr-spawn');
+  await mkdir(state, { recursive: true });
+  const report = join(reportDir, 'r.md');
+  await writeFile(join(state, 'closed.jsonl'), JSON.stringify({ at: 'other', report }) + '\n');
+  await writeFile(join(state, 'app-queue-coord.txt'),
+    `done\tlane\t${report}\t[lane lane] done: note. Read its report: ${report}\n`);
+  startDeliverer({ ...env, FAKE_HC_GONE_GET: 'lane' }, 'coord');
+  await until(() => readSends(root).length === 1, 'not delivered');
+  await until(() => !existsSync(join(state, 'app-queue-coord.txt')), 'queue not drained');
+  assert.match(readSends(root)[0].text, /\[lane lane\] done: note\./);
 });
 
 test('a garbled hc get reply keeps the queue', async t => {

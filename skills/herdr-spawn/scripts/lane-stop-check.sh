@@ -11,6 +11,11 @@
 # which only its coordinator can take to the human. A coordinator may not stop while one of its
 # lanes waits on its answer. Working lanes never hold a coordinator: waiting idle for notices is its normal state,
 # and the watcher wakes it.
+# A coordinator or orchestrator that leaves lanes open after they reported done is told to close them, in one block per
+# report, again after HERDR_SPAWN_CLOSE_REMIND_MINUTES (default 60, 0 turns it off) while they stay open. A lane whose
+# done notice is still queued is not counted: its coordinator has not heard of it yet. One whose agent still works is:
+# it declares done in mid-turn, its coordinator may never stop again, and lane.sh close waits for that turn. Any
+# session is told the same of the ordinary sessions it spawned, once they are idle after a turn.
 # After three blocks in a row the stop goes through and the watcher's stopped notice takes over, rather than
 # spinning the agent. The count starts over when the lane's lane_report token changes (lane.sh, including a
 # coordinator's reply, sets a fresh one), so the count file is the only state this script keeps.
@@ -47,6 +52,29 @@ own_lanes() {
     | [.[] | select(.state == "live" and .agent_status == "blocked")] as $blocked
     | "\($working) \($escalated | key) \($escalated | names)", "\($blocked | key) \($blocked | names)"
   '
+}
+
+# Prints what to close now among the finished own lanes and spawned sessions, and records when each was last named.
+to_close() {
+  local every=${HERDR_SPAWN_CLOSE_REMIND_MINUTES:-60} out lanes sessions key=${pane//[!A-Za-z0-9_-]/_} asked
+  asked=$state/closeask-$key
+  [[ $every =~ ^[0-9]{1,6}$ ]] || every=60
+  every=$((10#$every * 60))
+  [ "$every" -gt 0 ] || return 0
+  out=$("$dir/lanes-of.sh" "$mode" "$pane" --children | jq -rs --argjson now "$(date +%s)" --argjson every "$every" \
+    --arg asked "$(cat "$asked" 2>/dev/null)" --arg queued "$(cat "$state/queue-$key.txt" "$state/app-queue-$key.txt"* 2>/dev/null)" '
+    ([$asked | split("\n")[] | capture("^(?<t>[0-9]+) (?<r>.+)$") | {key: .r, value: (.t | tonumber)}] | from_entries) as $last
+    | [.[] | .lane = (.l.lane_of != null)
+      | select(.state == "live" and if .lane then .l.lane_state == "done" and .agent_status != "blocked"
+          else .turns > 0 and (.agent_status | IN("idle", "done")) end)
+      | .r = (.l.lane_report // .at | tostring | gsub("\\s"; "_")) | "\t\(.l.lane_report // .at)\t" as $q | select($queued | contains($q) | not)
+      | .t = ($last[.r] // 0) | .due = ($now - .t >= $every)] | select(length > 0) | . as $all
+    | ([true, false] | map(. as $lane | $all | map(select(.due and .lane == $lane) | .shown) | join(", ")) | join("\u001f")), (.[] | "\(if .due then $now else .t end) \(.r)")') || return 0
+  if [ -z "$out" ]; then rm -f "$asked"; return 0; fi
+  (umask 077; mkdir -p "$state" && printf '%s\n' "${out#*$'\n'}" >"$asked") || return 0
+  IFS=$'\x1f' read -r lanes sessions <<<"${out%%$'\n'*}"
+  [ -z "$lanes" ] || echo "Lanes done but still open: $lanes. Close each one whose result you have verified and integrated: $dir/lane.sh close <lane>... (it records how to reopen the conversation). Leave open only a lane you are about to send corrections or more work."
+  [ -z "$sessions" ] || echo "Sessions you started, now idle: $sessions. Close each one that finished its task and that neither you nor the user will use again: $dir/lane.sh close <name>... Leave the others open."
 }
 
 hold_for() { # <names> <last sentence>
@@ -101,7 +129,13 @@ else
   [ -z "$waiting" ] || hold_for "$waiting" "Ask the human first only if the decision is critical and was never settled."
 fi
 
-if [ -z "$reason" ]; then rm -f "$count"; exit 0; fi
+if [ -z "$reason" ]; then
+  rm -f "$count"
+  if [ -z "$lane" ] || [ "$lane" = orchestrator ]; then
+    to_close
+  fi
+  exit 0
+fi
 { read -r n last sent <"$count"; } 2>/dev/null || n=0
 [ "${last:-}" = "$report" ] || { n=0; sent=; }
 if [ "$n" -ge 3 ]; then

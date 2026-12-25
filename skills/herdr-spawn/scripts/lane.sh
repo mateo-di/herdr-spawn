@@ -2,7 +2,7 @@
 # Usage (in a lane):        lane.sh done "<one-line summary>" <report-file>
 #                           lane.sh escalate "<one-line summary>" <question-file> | milestone "<one-line summary>" <report-file> | working
 #                           lane.sh post <type> --ref <ref> [--to <lane>] [--ttl <s>] "<summary>" [<detail-file>] | events [...] | peers | wait-event ...
-#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>] | events [...] | peers
+#       (in the coordinator): lane.sh coordinator [--quiet|--rules] | reply <lane-name|pane> "<answer>" | close [--force] <lane>... | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>] | events [...] | peers
 # A lane declares its state in the lane_state pane token (working, done, escalated) instead of the watcher
 # guessing it, and otherwise only talks to herdr. milestone is the rare third notice: it stores a report like done
 # but leaves the lane working, so the coordinator hears of an important step without the lane stopping. done, escalate
@@ -13,7 +13,9 @@
 # characters plus "..." because herdr cuts a token value at 79 silently); every call sets lane_report afresh (a
 # stamp, or that copy's path for done, escalate and milestone), which is how lanes-watch.sh sees a new declaration
 # and queues the notice. reply sends the coordinator's answer to a lane, marks it working again and makes sure the
-# coordinator's watcher runs. Needs HERDR_PANE_ID, LANE_COORDINATOR and LANE_MODE in a lane (spawn.sh --lane
+# coordinator's watcher runs. close ends a finished lane's terminal or pane, and those of its own lanes, after
+# recording in closed.jsonl what reopening its conversation needs. done alone never closes a lane: its coordinator
+# may still send corrections. Needs HERDR_PANE_ID, LANE_COORDINATOR and LANE_MODE in a lane (spawn.sh --lane
 # exports the last two). spawn.sh records each TUI lane in goals/<id>/lane.json with its Herdr agent_session; a
 # Herdr restart drops the names, tokens and the lane's LANE_* exports, so restore re-applies them in the
 # coordinator, and a lane without the exports reads its pane tokens or restores itself from that record.
@@ -24,7 +26,7 @@
 set -euo pipefail
 
 die() { echo "lane.sh: $*" >&2; exit 1; }
-usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>]"
+usage="usage: lane.sh done \"<one-line summary>\" <report-file> | escalate \"<one-line summary>\" <question-file> | milestone \"<one-line summary>\" <report-file> | working | post <type> --ref <ref> [--to <lane>] [--ttl <s>] \"<summary>\" [<detail-file>] | events [--lane <name>] [--type <type>] [--unread] [--coordinator <id>] | peers [--coordinator <id>] | wait-event --type <type> --ref <ref> [--from <lane>] [--timeout <s>] [--poll <s>] [--coordinator <id>] | coordinator [--quiet|--rules] | reply <lane> \"<answer>\" | close [--force] <lane>... | goal <lane-name|pane-or-terminal> | restore | board [--detail] [--tree] [--json] [<coordinator>]"
 [ $# -ge 1 ] || die "$usage"
 cmd=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -243,6 +245,13 @@ case $cmd in
     [ $# -eq 1 ] || { [ $# -eq 2 ] && { [ "$2" = --quiet ] || [ "$2" = --rules ]; }; } || die "$usage"
     ;;
   reply) [ $# -eq 3 ] && [ -n "$3" ] || die "$usage" ;;
+  close)
+    shift
+    force=0
+    if [ "${1:-}" = --force ]; then force=1; shift; fi
+    [ $# -ge 1 ] || die "$usage"
+    for arg; do case $arg in ''|-*) die "$usage" ;; esac; done
+    ;;
   goal) [ $# -eq 2 ] && [ -n "$2" ] || die "$usage" ;;
   restore) [ $# -eq 1 ] || die "$usage" ;;
   board)
@@ -345,6 +354,87 @@ if [ "$cmd" = reply ]; then
   fi
   start_watcher "$of"
   exit 0
+fi
+
+# Prints one object for a lane or other child session, with a verdict on closing it: ok, foreign (another session's),
+# unfinished, or working or blocked. shown is the only name to print: a child sets its own name and labels.
+close_info() { # <lane> <owner>
+  # shellcheck disable=SC2016 # $o is a jq variable.
+  local verdict='
+    | .shown = ((.name | if type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}\\z") then . else null end) // .at)
+    | .verdict = if .of != $o and .parent != $o then "foreign"
+        elif .of != null and .lane_state != "done" then "unfinished"
+        elif .status == "working" or .status == "blocked" then .status
+        elif .of == null and ((.turns > 0 and (.status | IN("idle", "done"))) | not) then "unfinished"
+        else "ok" end'
+  if [ "$app" = 1 ]; then
+    (unset HC_TERMINAL_ID; hc get "$1" --json 2>/dev/null) | jq -ce --arg o "$2" '
+      select(.state == "live") | (.labels // {}) as $l | (.status | if type == "object" then . else {} end) as $st
+      | {at: .address, name, of: $l.lane_of, parent, lane_mode: $l.lane_mode, lane_state: $l.lane_state,
+         status: $st.state, turns: .turn, agent: $st.app, session: $l["claude.session"], cwd: ($l["claude.cwd"] // .cwd),
+         report: $l.lane_report, note: $l.lane_note}'"$verdict" 2>/dev/null
+  else
+    herdr agent get "$1" 2>/dev/null | jq -ce --arg o "$2" '
+      .result.agent | (.tokens // {}) as $t
+      | {at: .pane_id, name, of: $t.lane_of, parent: $t.spawned_by, lane_mode: $t.lane_mode, lane_state: $t.lane_state,
+         status: .agent_status, turns: .completion_seq, agent, session: .agent_session.value, cwd,
+         report: $t.lane_report, note: $t.lane_note}'"$verdict" 2>/dev/null
+  fi
+}
+
+# Closes one lane or session after its own children. Returns 1 with a reason, and leaves it open, when it is not the
+# owner's or not finished; --force skips only the finished checks, for its children too. Never dies, so one refusal
+# does not stop the others.
+close_lane() { # <lane> <owner> [<addresses of the sessions being closed above it>]
+  local lane=$1 owner=$2 above="${3:- }" rec at shown verdict subs sub rc=0 surface=tui
+  while :; do
+    rec=$(close_info "$lane" "$owner") || { echo "lane.sh: no live lane or session $lane" >&2; return 1; }
+    read -r at shown verdict < <(jq -r '"\(.at) \(.shown) \(.verdict)"' <<<"$rec")
+    # A lane declares done in mid-turn, so give that turn a moment to end.
+    [ "$force" = 0 ] && [ "$verdict" = working ] && [ "$SECONDS" -lt "$wait_until" ] || break
+    sleep 1
+  done
+  case $verdict in
+    foreign) echo "lane.sh: $shown is not yours to close; the session that started it closes it" >&2; return 1 ;;
+    unfinished) [ "$force" = 1 ] || { echo "lane.sh: $shown has not finished (a lane reports done, another session ends a turn), left open; --force closes it anyway" >&2; return 1; } ;;
+    working|blocked) [ "$force" = 1 ] || { echo "lane.sh: $shown is still $verdict, left open; --force closes it anyway" >&2; return 1; } ;;
+  esac
+  above+="$at "
+  [ "$app" = 0 ] || surface=app
+  subs=$("$here/lanes-of.sh" "$surface" "$at" --children | jq -r 'select(.state == "live") | .at')
+  while IFS= read -r sub; do
+    [ -n "$sub" ] || continue
+    case $above in *" $sub "*) continue ;; esac # panes set their own tokens, so two can each claim the other
+    close_lane "$sub" "$at" "$above" </dev/null || { echo "lane.sh: $shown stays open because its own child $sub does" >&2; return 1; }
+  done <<<"$subs"
+  # Recorded first, so a close never loses the session it ended. A record alone silences nothing: lanes-watch.sh and
+  # lanes-deliver.sh drop a notice only when its lane is also gone.
+  if ! (umask 077; mkdir -p "$statedir" && jq -c --arg of "$owner" --argjson now "$(date +%s)" \
+    '{closed_at: $now, at, name: .shown, agent, session, cwd, lane_mode, lane_of: $of, report, note}' <<<"$rec" >>"$closed_log"); then
+    echo "lane.sh: could not record $shown in $closed_log, left open" >&2
+    return 1
+  fi
+  if [ "$app" = 1 ]; then
+    hc kill "$at" >/dev/null 2>&1 || rc=$?
+    case $rc in 0|3|11) ;; *) echo "lane.sh: hc kill $at ($shown) failed" >&2; return 1 ;; esac # 3 gone, 11 finished
+    hc rm "$at" >/dev/null 2>&1 || true
+  else
+    herdr pane close "$at" >/dev/null || { echo "lane.sh: herdr pane close $at ($shown) failed" >&2; return 1; }
+  fi
+  jq -r '"closed \(.shown), session \(.session | if type == "string" and test("\\A[A-Za-z0-9_-]{1,64}\\z") then . else "unknown" end)"' <<<"$rec"
+}
+
+if [ "$cmd" = close ]; then
+  if [ "$app" = 1 ]; then owner=$HC_TERMINAL_ID; else owner=${HERDR_PANE_ID:?lane.sh close needs HERDR_PANE_ID, the coordinator pane}; fi
+  closed_log=$statedir/closed.jsonl
+  failed=0
+  # One wait for the whole command: a wait per lane could add up past the caller's tool timeout.
+  wait_s=${HERDR_SPAWN_CLOSE_WAIT:-30}
+  [[ $wait_s =~ ^[0-9]{1,3}$ ]] || wait_s=30
+  wait_until=$((SECONDS + 10#$wait_s))
+  for arg; do close_lane "$arg" "$owner" || failed=1; done
+  [ "$failed" = 1 ] || echo "To reopen a conversation, see $closed_log"
+  exit "$failed"
 fi
 
 if [ "$cmd" = restore ]; then
@@ -766,7 +856,7 @@ if [ "$app" = 1 ]; then
   [ -n "$name" ] || name=$HC_TERMINAL_ID
   app_state "$HC_TERMINAL_ID" "$LANE_COORDINATOR" "$LANE_MODE" "$state" "lane_note=$n"
   if [ "$cmd" = "done" ]; then
-    msg="[lane $name] done: $n. Read its report: $report"
+    msg="[lane $name] done: $n. Read its report: $report. Once verified and integrated, close it: $here/lane.sh close $name"
   elif [ "$cmd" = milestone ]; then
     msg="[lane $name] milestone: $n. Read its report: $report"
   else

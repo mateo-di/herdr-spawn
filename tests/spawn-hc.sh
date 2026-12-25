@@ -297,6 +297,7 @@ assert_spawn() {
   grep -Fxq 'lane_state=working' "$TEST_ARGS"
   grep -Fxq 'goal_startup=pending' "$TEST_ARGS"
   grep -Fxq 'goal_mode=native' "$TEST_ARGS"
+  if grep -Fq 'spawned_by=' "$TEST_ARGS"; then exit 1; fi
   grep -Fxq 'goal_startup=ready' "$TEST_LABEL"
 }
 
@@ -304,6 +305,7 @@ out=$(bash "$repo/skills/herdr-spawn/scripts/spawn.sh" claude ordinary "$tmp/pro
 [[ $out == 't-child ordinary test-agent idle' ]]
 grep -Fxq 'herdr.space=sp-parent' "$TEST_ARGS"
 grep -Fxq 'herdr.tab=tb-parent' "$TEST_ARGS"
+grep -Fxq 'spawned_by=t-parent' "$TEST_ARGS"
 hc_has_no_notify
 if grep -Fq -- --model "$TEST_ARGS"; then exit 1; fi
 printf '%s\n' 'PASS: ordinary same-tab launches get both labels and --no-notify without the UI or a model override'
